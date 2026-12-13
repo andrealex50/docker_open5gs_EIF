@@ -66,6 +66,74 @@ def qos(rows, ref, t_a, t_b):
             'passa': bool(lat) and rate >= MIN_RATE and p95 <= MAX_P95_MS and gap <= MAX_GAP_S}
 
 
+def cadeia(run, ev, cyc, cfg):
+    af = [json.loads(l) for l in open(run / 'af.jsonl')]
+    sub_ev = {e['fase']: e for e in ev if e['fase'] in ('subscricoes_antes', 'subscricoes_depois')}
+    ids = {k: sorted((s['id'], s['request']['supi'], s['eifSubId']) for s in (v.get('subs') or []))
+           for k, v in sub_ev.items()}
+    same = bool(ids.get('subscricoes_antes')) and ids.get('subscricoes_antes') == ids.get('subscricoes_depois')
+    supi1 = cfg['cams']['cam1']['supi']
+    reps = []
+    for n in af:
+        b = n['body']
+        for r in b.get('reports', []):
+            m = r.get('x-energyMeta') or {}
+            reps.append({'af_ns': n['utc_ns'], 'supi': b.get('supi'), 'sub': b.get('subscription'),
+                         'energy': (r.get('energyInfo') or {}).get('energy'), 'abstained': m.get('abstained'),
+                         'reason': m.get('reason'), 'w0': m.get('windowStart'), 'w1': m.get('windowEnd'),
+                         'mixed': m.get('mixedWindow'),
+                         'parts': {p['site']: p.get('selectedBytes', 0) for p in m.get('parts', [])}})
+    from datetime import datetime
+
+    def ns(x):
+        return int(datetime.fromisoformat(x.replace('Z', '+00:00')).timestamp() * 1e9) if x else None
+    cam1 = [r for r in reps if r['supi'] == supi1]
+    subs1 = {r['sub'] for r in cam1}
+    after = []
+    for m in cyc:
+        if not m.get('t_sessao'):
+            continue
+        hit = [r for r in cam1 if r['w1'] and ns(r['w1']) > m['t_sessao'] and r['parts'].get(m['dst'], 0) > 0]
+        first = min(hit, key=lambda r: r['af_ns']) if hit else None
+        after.append({'ciclo': m['ciclo'], 'sentido': f"{m['src']}->{m['dst']}",
+                      'notificacao_com_trafego_destino': bool(first),
+                      'ms_sessao_a_notificacao_af': (first['af_ns'] - m['t_sessao']) // 10**6 if first else None,
+                      'energia': first['energy'] if first else None})
+    mixed = [r for r in cam1 if r['mixed']]
+    # reconciliation, IP layer: UE-side (uesimtun0) vs UPF-side (N6 tunnel interface) per camera
+    tr = [json.loads(l) for l in open(run / 'trafego.jsonl')] if (run / 'trafego.jsonl').exists() else []
+    rec = {}
+    for cam in cfg['cams']:
+        ue = [t for t in tr if t['lado'] == 'ue' and t['cam'] == cam]
+        up = [t for t in tr if t['lado'] == 'upf' and t['cam'] == cam]
+        ue_ul, ue_dl = sum(t['ul'] for t in ue), sum(t['dl'] for t in ue)
+        up_ul, up_dl = sum(t['ul'] for t in up), sum(t['dl'] for t in up)
+        # windows where the camera had bytes at two sites (mixed): UE vs sum of both sites
+        by_w = {}
+        for t in up:
+            by_w.setdefault(t['w1'] // 10**9, {}).setdefault(t['site'], 0)
+            by_w[t['w1'] // 10**9][t['site']] += t['ul']
+        ue_w = {t['w1'] // 10**9: t['ul'] for t in ue}
+        mixed_w = [{'w1_s': w, 'upf_por_site': v, 'upf_soma': sum(v.values()), 'ue': ue_w.get(w)}
+                   for w, v in sorted(by_w.items()) if len(v) > 1]
+        tol = max(0.01 * max(ue_ul, 1), 2 * 30_000)
+        rec[cam] = {'ue_ul': ue_ul, 'upf_ul': up_ul, 'dif_ul': ue_ul - up_ul,
+                    'ue_dl': ue_dl, 'upf_dl': up_dl, 'dif_dl': up_dl - ue_dl,
+                    'janelas_mistas': mixed_w, 'tolerancia_bytes': int(tol),
+                    'passa': ue_ul > 0 and abs(ue_ul - up_ul) <= tol and abs(up_dl - ue_dl) <= tol}
+    return {
+        'notificacoes_af': len(af), 'relatorios': len(reps),
+        'relatorios_com_energia': sum(1 for r in reps if r['energy'] is not None),
+        'abstencoes': sorted({r['reason'] for r in reps if r['abstained']} - {None}),
+        'subscricao_mesma': {'ids': ids, 'subscricoes_cam1_nas_notificacoes': sorted(subs1),
+                             'passa': same and len(subs1) == 1},
+        'notificacao_pos_mudanca': {'mudancas': after, 'passa': bool(after) and all(
+            a['notificacao_com_trafego_destino'] for a in after)},
+        'janela_mista': {'n': len(mixed), 'exemplo': mixed[0] if mixed else None, 'passa': bool(mixed)},
+        'reconciliacao': {'por_camera': rec, 'passa': bool(rec) and all(v['passa'] for v in rec.values())},
+    }
+
+
 def site_of(inst):
     return (inst or '?')[0]
 
@@ -191,6 +259,13 @@ def main():
             'passa': r.get('erro') == 'timeout confirmacao' and not rem and bool(rf.get('ok'))
             and upf_site.get((rf.get('sessao') or {}).get('upf')) == r['src']}
 
+    # --- 7. energy chain: same AF subscription before/after, notifications with the new session's
+    #        traffic, mixed window, and UE/UPF byte reconciliation at the IP layer ---
+    chain = None
+    if (run / 'af.jsonl').exists():
+        chain = cadeia(run, ev, cyc, cfg)
+        checks['cadeia'] = chain
+
     core = ['tres_ciclos_consecutivos', 'pedido_repetido_sem_efeito', 'ip_novo_em_todas']
     parts = {k: checks[k] for k in core}
     parts.update({k: checks[k]['passa'] for k in ('caminho_cam1', 'caminho_cam2', 'cam2_sessao_mantida',
@@ -200,10 +275,15 @@ def main():
         parts[k] = checks[k]['passa'] if k in checks else None
     checks['resumo_movimento'] = parts
     checks['g1_movimento_passa'] = all(v is True for v in parts.values())
-    checks['g1_pendente'] = ['subscricao AF antes/depois (cadeia EIF->NEF->AF)',
-                             'reconciliacao de bytes dos dois lados na mesma camada, incl. janela mista']
+    if chain:
+        checks['resumo_cadeia'] = {k: chain[k]['passa'] for k in ('subscricao_mesma', 'notificacao_pos_mudanca',
+                                                                  'janela_mista', 'reconciliacao')}
+        checks['g1_passa'] = checks['g1_movimento_passa'] and all(checks['resumo_cadeia'].values())
+    else:
+        checks['g1_pendente'] = ['corrida sem cadeia EIF->NEF->AF (usar --cadeia)']
     (run / 'g1_resultado.json').write_text(json.dumps(checks, indent=1))
     print(json.dumps({'run': run.name, 'resumo': parts, 'g1_movimento_passa': checks['g1_movimento_passa'],
+                      'resumo_cadeia': checks.get('resumo_cadeia'), 'g1_passa': checks.get('g1_passa'),
                       'qos_ciclos': {c: {k: q[k] for k in ('uteis_por_s', 'p95_ms', 'intervalo_max_s', 'perdidos',
                                                             'errados', 'passa')}
                                      for c, q in checks['qos_ciclos'].items()},

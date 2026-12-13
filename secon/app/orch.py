@@ -133,12 +133,17 @@ class Run:
     def wait_emitters(self, timeout):
         end = time.time() + timeout
         for cam, name in self.emitters.items():
-            while time.time() < end:
+            forced = False
+            while True:
                 r = subprocess.run(['docker', 'inspect', name], capture_output=True)
                 if r.returncode != 0:
                     break
+                if time.time() >= end:
+                    subprocess.run(['docker', 'stop', '-t', '5', name], capture_output=True)
+                    forced = True
+                    break
                 time.sleep(1)
-            self.event(fase='emissor_fim', cam=cam)
+            self.event(fase='emissor_fim', cam=cam, forcado=forced)
 
     # ---------- placement ----------
     def place(self, cam, site, replica, pref_id):
@@ -309,6 +314,52 @@ class Run:
         self.event(fase='recusa_verificada', op=op, cam=cam, sessao_antes=before, sessao_depois=after, ok=ok)
         return {'op': op, 'cam': cam, 'http': code, 'ok': ok, 'caso': 'recusa', 't_pedido': t_req}
 
+    # ---------- energy chain (AF side) ----------
+    def chain_start(self, extra_after_s):
+        """Start the feeder and the AF receiver for this run, and subscribe each camera at the NEF."""
+        ch = self.cfg['chain']
+        here = os.path.dirname(os.path.abspath(__file__))
+        self.procs = []
+        self.procs.append(subprocess.Popen(
+            ['python3', os.path.join(here, 'af.py'), '--bind', ch['af_bind'], '--port', str(ch['af_port']),
+             '--log', str(self.dir / 'af.jsonl')], stdout=subprocess.DEVNULL, stderr=open(self.dir / 'af.err', 'w')))
+        self.procs.append(subprocess.Popen(
+            ['python3', os.path.join(here, 'feeder.py'), '--config', self.cfg['_path'], '--collector', ch['collector'],
+             '--out', str(self.dir), '--window', str(ch.get('window_s', 10))],
+            stdout=subprocess.DEVNULL, stderr=open(self.dir / 'feeder.err', 'w')))
+        time.sleep(2)
+        self.nef_subs = {}
+        for cam, c in self.cfg['cams'].items():
+            body = {'notificationDestination': f"http://{ch['af_bind']}:{ch['af_port']}/af/v1/energy",
+                    'supi': c['supi'], 'dnn': 'internet', 'snssai': {'sst': 1}, 'event': 'PDU_SESSION_ENERGY',
+                    'repPeriod': ch.get('window_s', 10), 'propagateMeta': True}
+            code, r = Http.req('POST', f"{ch['nef']}/3gpp-energy/v1/{ch.get('af_id', 'secon-orch')}/subscriptions", body)
+            self.nef_subs[cam] = (r or {}).get('id') if isinstance(r, dict) else None
+            self.event(fase='subscricao_af', cam=cam, http=code, resp=r)
+        self.chain_tail_s = extra_after_s
+
+    def chain_snapshot(self, name):
+        ch = self.cfg['chain']
+        code, r = Http.req('GET', f"{ch['nef']}/3gpp-energy/v1/{ch.get('af_id', 'secon-orch')}/subscriptions")
+        self.event(fase=f'subscricoes_{name}', http=code, subs=r)
+        return r
+
+    def chain_stop(self):
+        ch = self.cfg['chain']
+        # let the last windows reach the AF (EIF report lag + period), then unsubscribe
+        time.sleep(self.chain_tail_s)
+        for cam, sid in (self.nef_subs or {}).items():
+            if sid:
+                code, _ = Http.req('DELETE', f"{ch['nef']}/3gpp-energy/v1/{ch.get('af_id', 'secon-orch')}/subscriptions/{sid}")
+                self.event(fase='subscricao_af_removida', cam=cam, http=code)
+        for p in self.procs:
+            p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
     # ---------- capture ----------
     def pcap_start(self, iface, filt):
         self.pcap = subprocess.Popen(['sudo', '-n', 'tcpdump', '-i', iface, '-U', '-w',
@@ -387,9 +438,11 @@ def main():
     g.add_argument('--warmup', type=float, default=20)
     g.add_argument('--recusa', action='store_true')
     g.add_argument('--reversao', action='store_true')
+    g.add_argument('--cadeia', action='store_true', help='feeder + EIF->NEF->AF subscriptions during the run')
     s = sub.add_parser('estado')
     a = ap.parse_args()
     cfg = json.load(open(a.config))
+    cfg['_path'] = os.path.abspath(a.config)
     if a.cmd == 'estado':
         r = Run.__new__(Run)
         r.cfg = cfg
@@ -398,6 +451,10 @@ def main():
     run_id = 'G1-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
     run = Run(cfg, Path(a.out) / run_id, run_id)
     run.setup(cfg['initial'])
+    if a.cadeia:
+        run.chain_start(extra_after_s=cfg['chain'].get('tail_s', 50))
+        time.sleep(cfg['chain'].get('lead_s', 30))
+        run.chain_snapshot('antes')
     run.snapshot('antes')
     run.pcap_start(cfg.get('pcap_iface', 'any'), cfg.get('pcap_filter', 'sctp or udp port 8805'))
     cams = list(cfg['cams'])
@@ -444,6 +501,9 @@ def main():
         time.sleep(a.dwell)
     run.wait_emitters(timeout=dur + 30)
     run.snapshot('depois')
+    if a.cadeia:
+        run.chain_snapshot('depois')
+        run.chain_stop()
     run.pcap_stop()
     t_end = now()
     run.collect(run.t_start, t_end)

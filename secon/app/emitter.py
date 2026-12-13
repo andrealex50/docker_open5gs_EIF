@@ -16,6 +16,7 @@ import csv
 import json
 import os
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -68,6 +69,12 @@ class Emitter:
             s.settimeout(self.a.connect_timeout)
             s.connect((self.a.service, self.a.port))
             s.settimeout(None)
+            # A send must not block forever when the tunnel under the socket disappears
+            # (session released): SO_SNDTIMEO bounds sendall, TCP_USER_TIMEOUT drops a
+            # connection whose data stays unacknowledged. The reader keeps blocking reads.
+            ms = int(self.a.send_timeout * 1000)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack('ll', ms // 1000, (ms % 1000) * 1000))
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, ms * 2)
         except OSError as e:
             s.close()
             self.event(ev='connect_fail', ue_ip=ip, err=str(e))
@@ -185,7 +192,9 @@ def main():
     ap.add_argument('--duration', type=float, default=0, help='seconds, 0 = forever')
     ap.add_argument('--grace', type=float, default=2.0, help='s to wait for a result')
     ap.add_argument('--retry', type=float, default=1.0)
-    ap.add_argument('--connect-timeout', type=float, default=1.0)
+    ap.add_argument('--send-timeout', type=float, default=1.0, help='s; a blocked send drops the connection')
+    ap.add_argument('--connect-timeout', type=float, default=3.0,
+                    help='s; above the 1 s initial SYN retransmission so one retransmit is tried')
     ap.add_argument('--out', required=True)
     ap.add_argument('--events', required=True)
     Emitter(ap.parse_args()).run()

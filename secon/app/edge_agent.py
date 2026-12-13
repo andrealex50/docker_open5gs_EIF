@@ -50,6 +50,7 @@ class Agent:
         self.cams = {}       # cam -> dict(ue_ip, replica, vip, vip_port, since_ns)
         self.history = []    # closed intervals
         self.totals = {}     # cam -> {'ul': bytes, 'dl': bytes} accumulated over replaced rules
+        self.epoch = time.time_ns()  # counters restart from zero with each agent start
         self.replicas = {}   # id -> dict(port, http_port, proc, started_ns)
         self.log = open(a.log, 'a', buffering=1)
         self.setup_chains()
@@ -118,9 +119,15 @@ class Agent:
             rule = dict(ue_ip=ue_ip, replica=replica, port=port, vip=vip, vip_port=vip_port, since_ns=now)
             self.cams[cam] = rule
             present = self.rules_for('nat', 'SECON_N6', cam)
-        self.event(ev='n6_install', cam=cam, rule=rule, removed=removed, present=len(present))
+            # A SYN that reached this UPF before the rule existed left a conntrack entry with no NAT
+            # binding; its retransmissions would keep bypassing the DNAT. Drop entries of this UE.
+            ct = subprocess.run(['conntrack', '-D', '-s', ue_ip], capture_output=True, text=True)
+            m = re.search(r'(\d+) flow entr', ct.stderr)
+            ct_deleted = int(m.group(1)) if m else 0
+        self.event(ev='n6_install', cam=cam, rule=rule, removed=removed, present=len(present),
+                   conntrack_deleted=ct_deleted)
         return {'cam': cam, 'changed': True, 'rule': rule, 'removed_old': removed,
-                'rules_present': len(present)}
+                'rules_present': len(present), 'conntrack_deleted': ct_deleted}
 
     def _remove(self, cam, now, reason):
         old = self.cams.pop(cam, None)
@@ -235,6 +242,17 @@ def serve(agent, port):
                                                              int(b.get('vip_port', agent.a.vip_port))))
                     if method == 'DELETE' and len(p) == 3:
                         return self.reply(200, agent.remove(p[2]))
+                if p == ['n6', 'cumulative'] and method == 'GET':
+                    # bytes per camera since this agent started (removed rules included),
+                    # monotonic per (camera, agent epoch): consumers diff it per window
+                    with LOCK:
+                        cnt = agent.counters()
+                        cams = {}
+                        for c in set(cnt) | set(agent.totals):
+                            tot = agent.totals.get(c, {'ul': 0, 'dl': 0})
+                            cams[c] = {d: tot[d] + cnt.get(c, {}).get(d, {}).get('bytes', 0) for d in ('ul', 'dl')}
+                            cams[c]['epoch'] = agent.epoch
+                    return self.reply(200, {'utc_ns': time.time_ns(), 'epoch': agent.epoch, 'cams': cams})
                 if p == ['n6', 'history'] and method == 'GET':
                     return self.reply(200, agent.history)
                 if method == 'GET' and p == ['upflog']:

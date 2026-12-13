@@ -242,6 +242,73 @@ services:
     stdin_open: true
     tty: true
     network_mode: host
+  eif:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - mongo
+    container_name: secon-eif
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=eif
+      - EIF_ENERGY_COLLECTOR_HOST=${ENERGY_COLLECTOR_IP}
+      - EIF_ENERGY_COLLECTOR_PORT=8088
+      - EIF_REPORT_DELAY_SEC=${SECON_EIF_DELAY_SEC:-25}
+      - EIF_PROPAGATE_META=1
+    volumes:
+      - ../../eif:/mnt/eif
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${EIF_IP}
+  nef:
+    build: ../nef
+    image: secon_nef:dev
+    container_name: secon-nef
+    environment:
+      - NEF_EIF_URI=http://${EIF_IP}:7777
+      - NEF_CALLBACK_BASE=http://${SECON_NEF_IP:-172.22.0.45}:7777
+      - NEF_LOG=/data/nef.jsonl
+    volumes:
+      - ${SECON_DATA:-../run/lab/data}/nef:/data
+    ports:
+      - "127.0.0.1:7797:7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${SECON_NEF_IP:-172.22.0.45}
+  collector:
+    build:
+      context: ../..
+      dockerfile: secon/collector/Dockerfile
+    image: secon_collector:dev
+    container_name: secon-collector
+    depends_on:
+      - mongo
+    environment:
+      - ENERGY_COLLECTOR_PORT=8088
+      - ENERGY_COLLECTOR_MONGO_URI=mongodb://${MONGO_IP}:27017
+      - ENERGY_COLLECTOR_MONGO_DB=secon_energy_collector
+      - ENERGY_SOURCE=external_wattmeter
+      - EXTERNAL_ENERGY_SOURCE=external_wattmeter
+      - EXTERNAL_ENERGY_METRIC=measured_energy
+      - POWERAPI_COMPARISON_ENABLED=false
+      - ENERGY_ATTRIBUTION_MODE=site_traffic_share
+      - ENERGY_SITE_OUTLETS=${SECON_SITE_OUTLETS:-A:17;B:21}
+      - ENERGY_MIN_COVERAGE=1.0
+      - ENERGY_SITE_ESTIMATE=true
+    volumes:
+      - ../../energy-collector:/app:ro
+    ports:
+      - "127.0.0.1:8088:8088/tcp"
+    networks:
+      default:
+        ipv4_address: ${ENERGY_COLLECTOR_IP}
   cam1:
     image: docker_ueransim
     container_name: secon-cam1

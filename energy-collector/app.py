@@ -8,6 +8,8 @@ from urllib.error import URLError
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
+import site_attribution
+
 try:
     from pymongo import MongoClient
     from pymongo.errors import PyMongoError
@@ -30,6 +32,10 @@ class UeMapping(BaseModel):
     ue_ip: str
     source: str = "manual"
     timestamp: str | None = None
+    # site_traffic_share mode: where the session is anchored (kept in the mapping history)
+    upf: str | None = None
+    site: str | None = None
+    pduSessionId: str | None = None
 
 
 class TrafficSample(BaseModel):
@@ -44,6 +50,11 @@ class TrafficSample(BaseModel):
     tx_bytes: int = Field(ge=0)
     rx_bytes: int = Field(ge=0)
     source: str = "manual"
+    # site_traffic_share mode: physical origin and interval [window_start, window_end) of a delta
+    site: str | None = None
+    window_start: str | None = None
+    window_end: str | None = None
+    counter_reset: bool = False
 
 
 class AndroidEnergySample(BaseModel):
@@ -67,6 +78,7 @@ class ExternalEnergySample(BaseModel):
 
 
 ue_mappings: dict[str, UeMapping] = {}
+ue_mapping_history: list[dict] = []
 traffic_samples: list[TrafficSample] = []
 android_samples: list[AndroidEnergySample] = []
 external_energy_samples: list[dict] = []
@@ -199,6 +211,29 @@ def energy_attribution_mode() -> str:
 def host_idle_baseline_w() -> float:
     value = env_float("ENERGY_HOST_IDLE_BASELINE_W", 0.0)
     return value if math.isfinite(value) and value >= 0 else 0.0
+
+
+def site_mode() -> bool:
+    return os.getenv("ENERGY_ATTRIBUTION_MODE", "").strip().lower() == "site_traffic_share"
+
+
+def site_outlets() -> dict[str, list[str]]:
+    """ENERGY_SITE_OUTLETS='A:17;B:21' (several outlets per site: 'A:17,18')."""
+    out = {}
+    for part in os.getenv("ENERGY_SITE_OUTLETS", "").split(";"):
+        if ":" in part:
+            site, outlets = part.split(":", 1)
+            out[site.strip()] = [o.strip() for o in outlets.split(",") if o.strip()]
+    return out
+
+
+def site_min_coverage() -> float:
+    value = env_float("ENERGY_MIN_COVERAGE", 1.0)
+    return min(1.0, max(0.0, value)) if math.isfinite(value) else 1.0
+
+
+def site_estimate_enabled() -> bool:
+    return os.getenv("ENERGY_SITE_ESTIMATE", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def energy_retention_days() -> int:
@@ -444,7 +479,35 @@ def store_energy_source_sample(sample: dict) -> None:
         energy_source_samples.append(sample)
 
 
+def sample_origin(sample: dict) -> tuple[str | None, str | None]:
+    metadata = sample.get("metadata") or {}
+    outlet = metadata.get("outlet")
+    return (str(outlet) if outlet is not None else None, metadata.get("site"))
+
+
 def store_external_energy_sample(sample: dict) -> None:
+    if site_mode():
+        # Physical origin is part of the identity: two outlets in the same window coexist.
+        outlet, _ = sample_origin(sample)
+        db = get_mongo_db()
+        if db is not None:
+            key = {"source": sample["source"], "metric": sample["metric"],
+                   "window_start": sample["window_start"], "window_end": sample["window_end"],
+                   "metadata.outlet": outlet}
+            stored = document_with_expiry(sample)
+            stored["window_start_dt"] = parse_time(sample["window_start"])
+            stored["window_end_dt"] = parse_time(sample["window_end"])
+            db.external_energy_samples.replace_one(key, stored, upsert=True)
+        else:
+            external_energy_samples[:] = [
+                s for s in external_energy_samples
+                if not (s["source"] == sample["source"] and s["metric"] == sample["metric"] and
+                        s["window_start"] == sample["window_start"] and
+                        s["window_end"] == sample["window_end"] and sample_origin(s)[0] == outlet)
+            ]
+            external_energy_samples.append(sample)
+        return
+
     db = get_mongo_db()
     if db is not None:
         key = {
@@ -882,6 +945,16 @@ def upsert_ue_mapping(mapping: UeMapping):
         _, mapping.timestamp = canonical_utc_time(mapping.timestamp, "timestamp")
 
     db = get_mongo_db()
+    if site_mode():
+        # Keep the UE-IP-UPF history: a mapping is valid from its timestamp until the next one
+        # of the same SUPI, or until another SUPI takes the same IP.
+        entry = model_to_dict(mapping)
+        entry["valid_from"] = mapping.timestamp
+        if db is not None:
+            stored = dict(entry, valid_from_dt=parse_time(mapping.timestamp))
+            db.ue_mapping_history.insert_one(stored)
+        else:
+            ue_mapping_history.append(entry)
     if db is not None:
         document = model_to_dict(mapping)
         if mapping.gpsi is None:
@@ -907,6 +980,38 @@ def get_ue_mappings():
         return list(db.ue_mappings.find({}, {"_id": 0}))
 
     return list(ue_mappings.values())
+
+
+@app.get("/ue-mappings/history")
+def get_ue_mapping_history(supi: str | None = None, ue_ip: str | None = None):
+    return [h for h in mapping_history()
+            if (supi is None or h["supi"] == supi) and (ue_ip is None or h["ue_ip"] == ue_ip)]
+
+
+def mapping_history() -> list[dict]:
+    db = get_mongo_db()
+    if db is not None:
+        rows = list(db.ue_mapping_history.find({}, {"_id": 0, "valid_from_dt": 0}))
+    else:
+        rows = [dict(h) for h in ue_mapping_history]
+    rows.sort(key=lambda h: parse_time(h["valid_from"]))
+    return rows
+
+
+def supi_at(ue_ip: str, when: datetime) -> dict | None:
+    """Mapping that owned ue_ip at time `when` (latest entry with valid_from <= when, as long
+    as that SUPI did not move to another IP before `when`)."""
+    best = None
+    rows = mapping_history()
+    for h in rows:
+        if h["ue_ip"] == ue_ip and parse_time(h["valid_from"]) <= when:
+            best = h
+    if best is None:
+        return None
+    for h in rows:
+        if h["supi"] == best["supi"] and parse_time(best["valid_from"]) < parse_time(h["valid_from"]) <= when:
+            return None
+    return best
 
 
 @app.get("/ue-mappings/{supi}")
@@ -936,6 +1041,21 @@ def add_traffic_sample(sample: TrafficSample):
     else:
         _, sample.timestamp = canonical_utc_time(sample.timestamp, "timestamp")
 
+    if site_mode():
+        if sample.site is None:
+            raise HTTPException(status_code=400, detail="site is required in site_traffic_share mode")
+        if (sample.window_start is None) != (sample.window_end is None):
+            raise HTTPException(status_code=400, detail="window_start and window_end go together")
+        if sample.window_start is not None:
+            ws, sample.window_start = canonical_utc_time(sample.window_start, "window_start")
+            we, sample.window_end = canonical_utc_time(sample.window_end, "window_end")
+            if we < ws:
+                raise HTTPException(status_code=400, detail="window_end before window_start")
+        if sample.supi is None and sample.ue_ip is not None:
+            when = parse_time(sample.window_start or sample.timestamp)
+            owner = supi_at(sample.ue_ip, when)
+            sample.supi = owner["supi"] if owner else None
+
     if sample.supi is None and sample.ue_ip is not None:
         sample.supi = find_supi_by_ue_ip(sample.ue_ip)
 
@@ -950,7 +1070,11 @@ def add_traffic_sample(sample: TrafficSample):
 
     db = get_mongo_db()
     if db is not None:
-        db.traffic_samples.insert_one(model_to_dict(sample))
+        document = model_to_dict(sample)
+        if site_mode():
+            document["t_start_dt"] = parse_time(sample.window_start or sample.timestamp)
+            document["t_end_dt"] = parse_time(sample.window_end or sample.timestamp)
+        db.traffic_samples.insert_one(document)
         total_samples = db.traffic_samples.count_documents({})
     else:
         traffic_samples.append(sample)
@@ -994,6 +1118,81 @@ def add_android_sample(sample: AndroidEnergySample):
     }
 
 
+def _site_traffic(start: datetime, end: datetime) -> list:
+    db = get_mongo_db()
+    if db is not None:
+        rows = list(db.traffic_samples.find(
+            {"site": {"$ne": None}, "t_start_dt": {"$lt": end}, "t_end_dt": {"$gte": start}},
+            {"_id": 0}))
+    else:
+        rows = [model_to_dict(s) for s in traffic_samples if s.site is not None]
+    out = []
+    for r in rows:
+        t0 = parse_time(r.get("window_start") or r["timestamp"])
+        t1 = parse_time(r.get("window_end") or r["timestamp"])
+        if t0 >= end or t1 < start or r.get("supi") is None:
+            continue
+        out.append(site_attribution.Traffic(
+            supi=r["supi"], site=r["site"], start=t0, end=t1, tx_bytes=r["tx_bytes"],
+            rx_bytes=r["rx_bytes"], dnn=r.get("dnn"), snssai=r.get("snssai"), appId=r.get("appId"),
+            pduSessionId=r.get("pduSessionId"), ue_ip=r.get("ue_ip"),
+            counter_reset=bool(r.get("counter_reset"))))
+    return out
+
+
+def _site_energy(start: datetime, end: datetime) -> list:
+    source, metric = external_energy_source_name(), external_energy_metric_name()
+    db = get_mongo_db()
+    if db is not None:
+        rows = list(db.external_energy_samples.find(
+            {"source": source, "metric": metric, "window_start_dt": {"$lt": end},
+             "window_end_dt": {"$gt": start}}, {"_id": 0, "expires_at": 0}))
+    else:
+        rows = [s for s in external_energy_samples if s["source"] == source and s["metric"] == metric]
+    outlet_site = {o: s for s, outlets in site_outlets().items() for o in outlets}
+    out = []
+    for r in rows:
+        outlet, site = sample_origin(r)
+        site = site or outlet_site.get(outlet)
+        if outlet is None or site is None:
+            continue
+        out.append(site_attribution.Energy(
+            site=site, outlet=outlet, start=parse_time(r["window_start"]), end=parse_time(r["window_end"]),
+            joules=r["value"], source=r["source"], metric=r["metric"], meta=r.get("metadata") or {}))
+    return out
+
+
+def site_energy_report(event, start_dt, end_dt, supi, pdu_session_id, dnn, snssai, app_id, flow_descs):
+    if flow_descs:
+        raise HTTPException(status_code=400, detail="flowDescs not supported in site_traffic_share mode")
+    traffic = _site_traffic(start_dt, end_dt)
+    energy = _site_energy(start_dt, end_dt)
+    result = site_attribution.attribute(
+        supi, start_dt, end_dt, traffic, energy, site_outlets(), min_coverage=site_min_coverage(),
+        estimator=estimate_energy_joules if site_estimate_enabled() else None,
+        dnn=dnn, snssai=snssai, appId=app_id, pduSessionId=pdu_session_id)
+    response = {
+        "supi": supi, "event": event, "start": format_utc(start_dt), "end": format_utc(end_dt),
+        "source": "abstention" if result["abstained"] else "external_wattmeter",
+        "storage": storage_backend(), "txBytes": result["txBytes"], "rxBytes": result["rxBytes"],
+        "durationSec": (end_dt - start_dt).total_seconds(),
+        "attribution": {
+            "method": "site_traffic_share", "abstained": result["abstained"], "reason": result["reason"],
+            "minCoverage": result["minCoverage"], "mixedWindow": result["mixedWindow"],
+            "parts": result["parts"], "residual": result["residual"],
+            "siteOutlets": site_outlets(),
+        },
+    }
+    if not result["abstained"]:
+        # Only a measured, fully covered value is projected on energyInfo.energy; an abstention
+        # leaves it out so a consumer cannot mistake an estimate for a measurement.
+        response["energyInfo"] = {"energy": result["energy"]}
+    add_optional_filters(response, pdu_session_id, dnn, snssai, app_id, None)
+    store_energy_attribution(dict(response, energySource={"parts": result["parts"]},
+                                  energyInfo=response.get("energyInfo", {"energy": None})))
+    return response
+
+
 @app.get("/energy/v1/report")
 def get_energy_report(
     event: str,
@@ -1020,6 +1219,11 @@ def get_energy_report(
 
     start_dt, start = canonical_utc_time(start, "start")
     end_dt, end = canonical_utc_time(end, "end")
+    if site_mode():
+        if end_dt <= start_dt:
+            raise HTTPException(status_code=400, detail="end must be after start")
+        return site_energy_report(event, start_dt, end_dt, supi, pduSessionId, dnn, snssai, appId,
+                                  flowDescs)
     has_scope_filter = (
         pduSessionId is not None or dnn is not None or snssai is not None or
         appId is not None or bool(flowDescs)
