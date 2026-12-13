@@ -237,6 +237,29 @@ def serve(agent, port):
                         return self.reply(200, agent.remove(p[2]))
                 if p == ['n6', 'history'] and method == 'GET':
                     return self.reply(200, agent.history)
+                if method == 'GET' and p == ['upflog']:
+                    path = os.path.join(agent.a.data, 'log', 'upf.log')
+                    lines = open(path, errors='replace').read().splitlines()[-5000:] if os.path.exists(path) else []
+                    return self.reply(200, lines)
+                if method == 'GET' and len(p) == 2 and p[0] == 'logs':
+                    # GET /logs/{name}?since=ns : raw JSONL lines (replica_X, edge_agent_S) with utc >= since
+                    name, _, q = p[1].partition('?')
+                    since = int(q.split('since=')[1]) if 'since=' in q else 0
+                    if not re.fullmatch(r'(replica_[A-Za-z0-9]+|edge_agent_[A-Za-z0-9]+)', name):
+                        return self.reply(400, {'error': 'bad log name'})
+                    path = os.path.join(agent.a.data, name + '.jsonl')
+                    out = []
+                    if os.path.exists(path):
+                        with open(path) as f:
+                            for line in f:
+                                try:
+                                    j = json.loads(line)
+                                except ValueError:
+                                    continue
+                                t = j.get('done_ns') or j.get('recv_ns') or j.get('utc_ns') or 0
+                                if t >= since:
+                                    out.append(j)
+                    return self.reply(200, out)
                 if p[:1] == ['replicas']:
                     if method == 'GET' and len(p) == 1:
                         return self.reply(200, [agent.replica_health(r) for r in agent.replicas])
