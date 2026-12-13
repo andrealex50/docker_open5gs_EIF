@@ -54,6 +54,7 @@ class Replica:
         self.connections = 0
         self.started = time.time_ns()
         self.inject = {}  # cam -> until_ns
+        self.cams = {}    # cam -> {'first_ns','last_ns','last_seq','count','consecutive_ok'}
         self.det = threading.local()
         self.ready = False
         # warm-up so that 'ready' means the model is loaded
@@ -100,6 +101,12 @@ class Replica:
                                                    seq, recv_ns, done_ns, len(body)) + body)
                 with self.lock:
                     self.processed += 1
+                    c = self.cams.setdefault(cam, {'first_ns': done_ns, 'count': 0, 'consecutive_ok': 0,
+                                                   'last_seq': None})
+                    c['consecutive_ok'] = c['consecutive_ok'] + 1 if (
+                        res is not None and c['last_seq'] is not None and seq == c['last_seq'] + 1) else (
+                        1 if res is not None else 0)
+                    c.update(last_ns=done_ns, last_seq=seq, count=c['count'] + 1)
                 self.write({'ev': 'frame', 'instance': self.instance, 'cam': cam,
                             'seq': seq, 'idx': idx, 'peer': peer[0], 'planned_ns': planned,
                             'sent_ns': sent, 'recv_ns': recv_ns, 'done_ns': done_ns,
@@ -127,7 +134,11 @@ def http_server(rep: Replica, addr, port):
             self.wfile.write(b)
 
         def do_GET(self):
-            if self.path == '/health':
+            if self.path == '/cams':
+                with rep.lock:
+                    self.send(200, {'instance': rep.instance, 'utc_ns': time.time_ns(),
+                                    'cams': {k: dict(v) for k, v in rep.cams.items()}})
+            elif self.path == '/health':
                 self.send(200, {'instance': rep.instance, 'ready': rep.ready,
                                 'processed': rep.processed, 'connections': rep.connections,
                                 'started_ns': rep.started, 'pid': os.getpid(),

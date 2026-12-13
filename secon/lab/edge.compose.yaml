@@ -1,0 +1,29 @@
+# SECON edge site: UPF and edge agent on the host network namespace.
+# Env (from the lab env file, not versioned): SECON_SITE, SECON_UPF_ADDR, SECON_SMF_ADDR, SECON_UE_SUBNET
+name: secon-edge
+services:
+  upf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    container_name: secon-upf
+    network_mode: host
+    privileged: true
+    environment:
+      - SECON_UPF_ADDR=${SECON_UPF_ADDR}
+      - SECON_SMF_ADDR=${SECON_SMF_ADDR}
+      - SECON_UE_SUBNET=${SECON_UE_SUBNET:-192.168.100.0/24}
+    entrypoint: ["/bin/bash", "/mnt/secon-upf/upf_init.sh"]
+    volumes:
+      - ../upf:/mnt/secon-upf:ro
+      - ${SECON_DATA:-./data}/log:/open5gs/install/var/log/open5gs
+    restart: "no"
+  agent:
+    image: secon_app:dev
+    container_name: secon-agent
+    network_mode: host
+    cap_add: [NET_ADMIN, NET_RAW]
+    depends_on: [upf]
+    command: ["python", "edge_agent.py", "--site", "${SECON_SITE}", "--bind", "${SECON_UPF_ADDR}",
+              "--ue-pool", "${SECON_UE_SUBNET:-192.168.100.0/24}", "--data", "/data"]
+    volumes:
+      - ../app:/app:ro
+      - ${SECON_DATA:-./data}:/data

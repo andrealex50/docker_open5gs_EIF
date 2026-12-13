@@ -1,4 +1,5 @@
 # SECON testbed SMF: two UPFs (A = SMF_UPF_IP, B = SECON_UPF_B_ADDR), same DNN and S-NSSAI.
+# No SMF GTP-U: in the lab the gNB uses UDP 2152 on the same host.
 # Rendered by secon/scripts/render.sh; the SMF init script substitutes the remaining names.
 logger:
     file:
@@ -28,9 +29,6 @@ smf:
         scp:
           - uri: http://SCP_IP:7777
     gtpc:
-      server:
-        - address: SMF_IP
-    gtpu:
       server:
         - address: SMF_IP
     pfcp:

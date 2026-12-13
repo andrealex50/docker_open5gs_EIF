@@ -1,0 +1,323 @@
+# SECON testbed, central node: 5GC control plane, gNB and camera UEs.
+# SMF and gNB use the host network (PFCP and N3 to the edge UPFs); the rest is on a bridge.
+# Render first: secon/scripts/render.sh lab LAB_ENV   (writes secon/run/lab/smf.yaml)
+# Run: docker compose --env-file ../../.env --env-file LAB_ENV -f central.compose.yaml up -d
+name: secon-central
+services:
+  mongo:
+    image: mongo:6.0
+    container_name: secon-mongo
+    command: --bind_ip 0.0.0.0
+    env_file:
+      - ../../.env
+    volumes:
+      - secon_mongodb:/data/db
+    networks:
+      default:
+        ipv4_address: ${MONGO_IP}
+  nrf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    container_name: secon-nrf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=nrf
+    volumes:
+      - ../../nrf:/mnt/nrf
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${NRF_IP}
+  scp:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+    container_name: secon-scp
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=scp
+    volumes:
+      - ../../scp:/mnt/scp
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${SCP_IP}
+  ausf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+    container_name: secon-ausf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=ausf
+    volumes:
+      - ../../ausf:/mnt/ausf
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${AUSF_IP}
+  udr:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - mongo
+    container_name: secon-udr
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=udr
+    volumes:
+      - ../../udr:/mnt/udr
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${UDR_IP}
+  udm:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+    container_name: secon-udm
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=udm
+    volumes:
+      - ../../udm:/mnt/udm
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${UDM_IP}
+  amf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - ausf
+      - udm
+      - udr
+      - pcf
+      - bsf
+    container_name: secon-amf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=amf
+    volumes:
+      - ../../amf:/mnt/amf
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "38412/sctp"
+      - "7777/tcp"
+      - "9091/tcp"
+    # ports:
+    #   - "38412:38412/sctp"
+    networks:
+      default:
+        ipv4_address: ${AMF_IP}
+  pcf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - mongo
+    container_name: secon-pcf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=pcf
+    volumes:
+      - ../../pcf:/mnt/pcf
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+      - "9091/tcp"
+    networks:
+      default:
+        ipv4_address: ${PCF_IP}
+  bsf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - mongo
+    container_name: secon-bsf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=bsf
+    volumes:
+      - ../../bsf:/mnt/bsf
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${BSF_IP}
+  nssf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - mongo
+    container_name: secon-nssf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=nssf
+    volumes:
+      - ../../nssf:/mnt/nssf
+      - ${SECON_DATA:-../run/lab/data}/log-core:/open5gs/install/var/log/open5gs
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    expose:
+      - "7777/tcp"
+    networks:
+      default:
+        ipv4_address: ${NSSF_IP}
+  smf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    depends_on:
+      - nrf
+      - scp
+      - amf
+    container_name: secon-smf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=smf
+      - SMF_IP=${SECON_CENTRAL_ADDR}
+      - SMF_UPF_IP=${SECON_UPF_A_ADDR}
+      - SMF_UPF_PREF_SUPI_PREFIX=imsi-00101
+    volumes:
+      - ../../smf:/mnt/smf
+      - ../run/lab/smf.yaml:/mnt/smf/smf.yaml:ro
+      - ${SECON_DATA:-../run/lab/data}/log-smf:/open5gs/install/var/log/open5gs
+    network_mode: host
+  gnb:
+    image: docker_ueransim
+    container_name: secon-gnb
+    depends_on:
+      - amf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=ueransim-gnb
+      - NR_GNB_IP=${SECON_CENTRAL_ADDR}
+    volumes:
+      - ../../ueransim:/mnt/ueransim
+    cap_add:
+      - NET_ADMIN
+    privileged: true
+    stdin_open: true
+    tty: true
+    network_mode: host
+  cam1:
+    image: docker_ueransim
+    container_name: secon-cam1
+    depends_on:
+      - gnb
+    env_file:
+      - ../../.env
+    environment:
+      - CAM_IMSI=001011234567901
+      - CAM_IMEI=356938035643901
+      - CAM_IMEISV=4370816125816901
+      - NR_GNB_IP=${SECON_CENTRAL_ADDR}
+    entrypoint: ["/bin/bash", "/mnt/secon/ue_init.sh"]
+    volumes:
+      - ../ueransim:/mnt/secon:ro
+    cap_add:
+      - NET_ADMIN
+    privileged: true
+    stdin_open: true
+    tty: true
+    networks:
+      default:
+        ipv4_address: 172.22.0.71
+  cam2:
+    image: docker_ueransim
+    container_name: secon-cam2
+    depends_on:
+      - gnb
+    env_file:
+      - ../../.env
+    environment:
+      - CAM_IMSI=001011234567902
+      - CAM_IMEI=356938035643902
+      - CAM_IMEISV=4370816125816902
+      - NR_GNB_IP=${SECON_CENTRAL_ADDR}
+    entrypoint: ["/bin/bash", "/mnt/secon/ue_init.sh"]
+    volumes:
+      - ../ueransim:/mnt/secon:ro
+    cap_add:
+      - NET_ADMIN
+    privileged: true
+    stdin_open: true
+    tty: true
+    networks:
+      default:
+        ipv4_address: 172.22.0.72
+  emit1:
+    image: secon_app:dev
+    container_name: secon-emit1
+    network_mode: "service:cam1"
+    cap_add: [NET_ADMIN, NET_RAW]
+    profiles: [emit]
+    command: ["python", "emitter.py", "--cam", "cam1", "--video", "/video/frames", "--service", "10.200.0.10",
+              "--out", "/data/frames_cam1.csv", "--events", "/data/emit_cam1.jsonl", "--seed", "${SEED:-0}"]
+    volumes:
+      - ../app:/app:ro
+      - ${SECON_VIDEO:-../run/lab/video}:/video:ro
+      - ${SECON_DATA:-../run/lab/data}/ue:/data
+  emit2:
+    image: secon_app:dev
+    container_name: secon-emit2
+    network_mode: "service:cam2"
+    cap_add: [NET_ADMIN, NET_RAW]
+    profiles: [emit]
+    command: ["python", "emitter.py", "--cam", "cam2", "--video", "/video/frames", "--service", "10.200.0.10",
+              "--out", "/data/frames_cam2.csv", "--events", "/data/emit_cam2.jsonl", "--seed", "${SEED:-0}"]
+    volumes:
+      - ../app:/app:ro
+      - ${SECON_VIDEO:-../run/lab/video}:/video:ro
+      - ${SECON_DATA:-../run/lab/data}/ue:/data
+networks:
+  default:
+    name: secon_central
+    ipam:
+      config:
+        - subnet: ${TEST_NETWORK}
+volumes:
+  secon_mongodb:
+    name: secon_central_mongodb

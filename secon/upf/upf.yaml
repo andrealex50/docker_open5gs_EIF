@@ -1,0 +1,26 @@
+# SECON UPF: one DNN (internet) on ogstun, no NAT to the outside.
+logger:
+    file:
+      path: /open5gs/install/var/log/open5gs/upf.log
+global:
+  max:
+    ue: 1024
+upf:
+    pfcp:
+      server:
+        - address: SECON_UPF_ADDR
+      client:
+        smf:
+          - address: SECON_SMF_ADDR
+    gtpu:
+      server:
+        - address: SECON_UPF_ADDR
+    session:
+      - subnet: SECON_UE_SUBNET
+        gateway: SECON_UE_GW
+        dnn: internet
+        dev: ogstun
+    metrics:
+      server:
+        - address: SECON_UPF_ADDR
+          port: 9091
