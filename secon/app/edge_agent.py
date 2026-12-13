@@ -54,6 +54,7 @@ class Agent:
         self.replicas = {}   # id -> dict(port, http_port, proc, started_ns)
         self.log = open(a.log, 'a', buffering=1)
         self.setup_chains()
+        self.offload_off()
 
     def event(self, **kw):
         kw.setdefault('utc_ns', time.time_ns())
@@ -61,6 +62,11 @@ class Agent:
         self.log.write(json.dumps(kw, separators=(',', ':')) + '\n')
 
     # ---- iptables ----
+    def offload_off(self):
+        # same counting layer as the UE side: no GSO/TSO super-packets on the UPF tunnel device
+        r = subprocess.run(['ethtool', '-K', self.a.tun, 'gso', 'off', 'tso', 'off'], capture_output=True, text=True)
+        self.event(ev='offload_off', dev=self.a.tun, rc=r.returncode, err=r.stderr.strip()[:200])
+
     def setup_chains(self):
         for table, chain, hooks in (('nat', 'SECON_N6', ['PREROUTING']),
                                     ('mangle', 'SECON_CNT', ['PREROUTING', 'POSTROUTING'])):

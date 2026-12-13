@@ -44,6 +44,7 @@ class Emitter:
         self.ue_ip = None
         self.lock = threading.Lock()
         self.pending = {}  # seq -> row dict
+        self.offload_ip = None  # tunnel IP whose offload was switched off
         self.out = open(a.out, 'a', newline='', buffering=1)
         self.csv = csv.writer(self.out)
         if self.out.tell() == 0:
@@ -62,6 +63,13 @@ class Emitter:
             return False
         subprocess.run(['ip', 'route', 'replace', f'{self.a.service}/32', 'dev', self.a.dev],
                        capture_output=True, timeout=2)
+        if ip != self.offload_ip:
+            # No segmentation offload on the tunnel: netfilter counters then see the packets as
+            # sent (same IP layer as the UPF side), not GSO super-packets.
+            r = subprocess.run(['ethtool', '-K', self.a.dev, 'gso', 'off', 'tso', 'off'],
+                               capture_output=True, text=True, timeout=2)
+            self.offload_ip = ip
+            self.event(ev='offload_off', ue_ip=ip, rc=r.returncode, err=r.stderr.strip()[:200])
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, self.a.dev.encode())

@@ -5,8 +5,9 @@ Every window W (default 10 s, aligned to the wall clock):
   - UPF side: per camera cumulative N6 bytes at each site (edge agent, mangle counters on the
     UPF tunnel interface, IP layer), delta per (camera, site) -> POST /samples/traffic with
     site and [window_start, window_end).
-  - UE side: per camera bytes on uesimtun0 counted inside the UE namespace by iptables rules that
-    survive tunnel re-creation (same IP layer). Kept only in the local record, for reconciliation.
+  - UE side: per camera bytes of the uesimtun0 device statistics (post-segmentation, same IP layer
+    as the UPF counters), accumulated across tunnel re-creations by uecount.py. Kept only in the
+    local record, for reconciliation.
   - Session map: SMF preference/session state; on a change of IP or UPF -> POST /ue-mappings.
   - Energy: once the PDU stream has a sample past the window end, integrate active power per
     outlet over the window (trapezoid, linear interpolation at the bounds, retained messages
@@ -52,11 +53,14 @@ def h2(url, timeout=3):
 
 
 class UeCounters:
-    """iptables counters inside each camera's network namespace (via a probe sidecar)."""
+    """UE-side bytes per camera from the tunnel device statistics (post-segmentation, the
+    same packets the UPF counts), accumulated across tunnel re-creations by uecount.py
+    running in a probe container in each camera's network namespace."""
 
-    def __init__(self, cams, image):
+    def __init__(self, cams, image, app_dir):
         self.cams = cams
         self.image = image
+        self.app_dir = app_dir
 
     def probe(self, cam):
         return f'secon-ueprobe-{cam}'
@@ -64,28 +68,20 @@ class UeCounters:
     def ensure(self):
         for cam, c in self.cams.items():
             name = self.probe(cam)
-            r = subprocess.run(['docker', 'inspect', '-f', '{{.State.Running}}', name], capture_output=True, text=True)
-            if r.stdout.strip() != 'true':
-                subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
-                subprocess.run(['docker', 'run', '-d', '--name', name, '--network', f"container:{c['container']}",
-                                '--cap-add', 'NET_ADMIN', '--entrypoint', 'sleep', self.image, 'infinity'],
-                               check=True, capture_output=True)
-            for chain, flag, d in (('OUTPUT', '-o', 'ul'), ('INPUT', '-i', 'dl')):
-                spec = [chain, flag, 'uesimtun0', '-m', 'comment', '--comment', f'secon:ue:{d}', '-j', 'RETURN']
-                ipt = ['docker', 'exec', name, 'iptables', '-t', 'mangle']
-                if subprocess.run(ipt + ['-C'] + spec, capture_output=True).returncode != 0:
-                    subprocess.run(ipt + ['-A'] + spec, check=True, capture_output=True)
+            subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
+            subprocess.run(['docker', 'run', '-d', '--name', name, '--network', f"container:{c['container']}",
+                            '-v', f'{self.app_dir}:/app:ro', self.image, 'python', 'uecount.py',
+                            '--dev', 'uesimtun0', '--period', '0.1', '--out', '/tmp/uecount.json'],
+                           check=True, capture_output=True)
+        time.sleep(1)
 
     def read(self, cam):
-        out = subprocess.run(['docker', 'exec', self.probe(cam), 'sh', '-c',
-                              'iptables -t mangle -L OUTPUT -v -x -n; iptables -t mangle -L INPUT -v -x -n'],
+        out = subprocess.run(['docker', 'exec', self.probe(cam), 'cat', '/tmp/uecount.json'],
                              capture_output=True, text=True).stdout
-        res = {'ul': 0, 'dl': 0}
-        for l in out.splitlines():
-            m = re.search(r'secon:ue:(ul|dl)', l)
-            if m:
-                res[m.group(1)] += int(l.split()[1])
-        return res
+        try:
+            return json.loads(out)
+        except ValueError:
+            return {'ul': 0, 'dl': 0}
 
 
 class Power:
@@ -171,7 +167,7 @@ def main():
     sites = cfg['sites']
     upf_site = {v['upf']: k for k, v in sites.items()}
     outlet_site = {str(v): k for k, v in cfg['outlets'].items()}
-    ue = UeCounters(cams, a.image)
+    ue = UeCounters(cams, a.image, cfg['app_dir'])
     ue.ensure()
     power = Power(cfg['mqtt_log'], outlet_site)
     W = int(a.window * 1e9)
@@ -228,7 +224,8 @@ def main():
                 p = prev_ue.get(cam, {'ul': 0, 'dl': 0})
                 reset = c['ul'] < p['ul'] or c['dl'] < p['dl']
                 rec('trafego', lado='ue', cam=cam, w0=prev_t, w1=t, ul=c['ul'] - (0 if reset else p['ul']),
-                    dl=c['dl'] - (0 if reset else p['dl']), reset=reset)
+                    dl=c['dl'] - (0 if reset else p['dl']), reset=reset, incarnacoes=c.get('incarnations'),
+                    nao_visto_s=c.get('unseen_s'))
             pending_energy.append(nxt - W)
         prev_upf, prev_ue, prev_t = cur_upf, cur_ue, t
         # energy of finished windows
