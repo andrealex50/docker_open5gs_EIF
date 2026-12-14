@@ -140,3 +140,14 @@ class Resets(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CoverageRoundingTest(unittest.TestCase):
+    def test_full_coverage_at_any_offset(self):
+        # pieces of 1 s samples summed as floats used to land just under 1.0 (spurious 'coverage')
+        t0 = datetime(2026, 12, 14, 2, 9, 0, tzinfo=timezone.utc)
+        e = [sa.Energy(site='A', outlet='17', start=t0 + timedelta(seconds=i), end=t0 + timedelta(seconds=i + 1),
+                    joules=10.0, source='external_wattmeter', metric='measured_energy', meta={}) for i in range(30)]
+        for us in range(0, 1000000, 7919):
+            w0 = t0 + timedelta(seconds=2, microseconds=us)
+            self.assertEqual(sa.outlet_energy(e, w0, w0 + timedelta(seconds=10))['coverage'], 1.0)

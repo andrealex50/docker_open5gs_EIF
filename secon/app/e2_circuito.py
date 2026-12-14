@@ -6,6 +6,8 @@ collector site_traffic_share + EIF with provenance) and each scenario, for --dur
   traffic: 100 000 bytes per second for one synthetic UE (1 000 000 bytes per 10 s window)
   C: 8 J per second only in the first half of every 10 s (40 J in 5 s of each 10 s window)
   D: 0.13 J per second all the time (1.3 J per 10 s window)
+  B: the subscribed camera at site A and another camera at site B, same traffic; both outlets
+     measured at 10 J/s (100 J per 10 s window each). Correct answer for the camera: 100 J.
 The EIF windows are not aligned with the 10 s pattern; every 10 s window holds exactly 5 s of
 C's energy (half coverage) and exactly 1.3 J of D's.
 
@@ -37,7 +39,8 @@ AF_BIND, AF_PORT = '172.23.0.1', 7096
 CONFIGS = {'referencia': {'E2_MODE': 'traffic_share', 'E2_META': '0', 'E2_DELAY': '5'},
            'referencia_com_meta': {'E2_MODE': 'traffic_share', 'E2_META': '1', 'E2_DELAY': '5'},
            'por_site': {'E2_MODE': 'site_traffic_share', 'E2_META': '1', 'E2_DELAY': '5'}}
-SUPI = {'C': 'imsi-999990000000001', 'D': 'imsi-999990000000002'}
+SUPI = {'C': 'imsi-999990000000001', 'D': 'imsi-999990000000002', 'B': 'imsi-999990000000003',
+        'B_outro': 'imsi-999990000000004'}
 
 
 def iso(t):
@@ -79,20 +82,36 @@ def feed(scenario, site_mode, stop, log):
         while time.time() < nxt + 0.2:
             if stop.wait(0.05):
                 return
-        tr = {'supi': SUPI[scenario], 'timestamp': iso(nxt), 'tx_bytes': 100_000, 'rx_bytes': 0,
-              'dnn': 'internet', 'snssai': '1', 'source': 'manual'}
-        if site_mode:
-            tr.update(site='A', window_start=iso(t), window_end=iso(nxt))
-        # the same samples go to every configuration (site fields are ignored by traffic_share)
-        c, r = http('POST', COLL + '/samples/traffic', tr)
-        log.write(json.dumps({'pedido': 'traffic', 'corpo': tr, 'http': c, 'resposta': r}) + '\n')
-        value = 0.13 if scenario == 'D' else (8.0 if t % 10 < 5 else None)
-        if value is not None:
-            en = {'source': 'external_wattmeter', 'metric': 'measured_energy', 'unit': 'joules',
-                  'window_start': iso(t), 'window_end': iso(nxt), 'value': value,
-                  'metadata': {'outlet': '17', 'site': 'A', 'sintetico': True}}
-            c, r = http('POST', COLL + '/energy-sources/samples', en)
-            log.write(json.dumps({'pedido': 'energy', 'corpo': en, 'http': c, 'resposta': r}) + '\n')
+        posts = []
+        if scenario == 'B':
+            # control B: camera B at site A, another camera at site B, both sites measured (10 J/s each)
+            for supi, site in ((SUPI['B'], 'A'), (SUPI['B_outro'], 'B')):
+                tr = {'supi': supi, 'timestamp': iso(nxt), 'tx_bytes': 100_000, 'rx_bytes': 0,
+                      'dnn': 'internet', 'snssai': '1', 'source': 'manual'}
+                if site_mode:
+                    tr.update(site=site, window_start=iso(t), window_end=iso(nxt))
+                posts.append(('traffic', '/samples/traffic', tr))
+            for outlet, site in (('17', 'A'), ('21', 'B')):
+                posts.append(('energy', '/energy-sources/samples',
+                              {'source': 'external_wattmeter', 'metric': 'measured_energy', 'unit': 'joules',
+                               'window_start': iso(t), 'window_end': iso(nxt), 'value': 10.0,
+                               'metadata': {'outlet': outlet, 'site': site, 'sintetico': True}}))
+        else:
+            tr = {'supi': SUPI[scenario], 'timestamp': iso(nxt), 'tx_bytes': 100_000, 'rx_bytes': 0,
+                  'dnn': 'internet', 'snssai': '1', 'source': 'manual'}
+            if site_mode:
+                tr.update(site='A', window_start=iso(t), window_end=iso(nxt))
+            # the same samples go to every configuration (site fields are ignored by traffic_share)
+            posts.append(('traffic', '/samples/traffic', tr))
+            value = 0.13 if scenario == 'D' else (8.0 if t % 10 < 5 else None)
+            if value is not None:
+                posts.append(('energy', '/energy-sources/samples',
+                              {'source': 'external_wattmeter', 'metric': 'measured_energy', 'unit': 'joules',
+                               'window_start': iso(t), 'window_end': iso(nxt), 'value': value,
+                               'metadata': {'outlet': '17', 'site': 'A', 'sintetico': True}}))
+        for kind, path, body in posts:
+            c, r = http('POST', COLL + path, body)
+            log.write(json.dumps({'pedido': kind, 'corpo': body, 'http': c, 'resposta': r}) + '\n')
         t = nxt
 
 
@@ -100,6 +119,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('out')
     ap.add_argument('--duracao', type=float, default=70)
+    ap.add_argument('--cenarios', default='C,D,B')
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -114,7 +134,7 @@ def main():
             summary['resultados'][cname] = {'erro': r.stderr[-500:]}
             continue
         time.sleep(15)      # EIF init waits 10 s, then registers at the NRF
-        for sc in ('C', 'D'):
+        for sc in a.cenarios.split(','):
             d = out / f'{cname}_{sc}'
             d.mkdir(exist_ok=True)
             af = subprocess.Popen(['python3', str(HERE / 'af.py'), '--bind', AF_BIND, '--port', str(AF_PORT),
@@ -159,10 +179,14 @@ def main():
         return [(g['energia_J'], g['fonte']) for g in res.get(c, {}).get(s, {}).get('notificacoes', [])[1:]]
     summary['comparacao'] = {
         'referencia_C': vals('referencia', 'C'), 'referencia_D': vals('referencia', 'D'),
-        'por_site_C': vals('por_site', 'C'), 'por_site_D': vals('por_site', 'D')}
+        'por_site_C': vals('por_site', 'C'), 'por_site_D': vals('por_site', 'D'),
+        'referencia_B': vals('referencia', 'B'), 'por_site_B': vals('por_site', 'B')}
     rc, rd = summary['comparacao']['referencia_C'], summary['comparacao']['referencia_D']
     summary['referencia_AF_nao_distingue_C_de_D'] = bool(rc and rd) and {round(x[0] or -1, 3) for x in rc} == {
         round(x[0] or -1, 3) for x in rd}
+    for c in ('referencia', 'por_site'):
+        b = [x[0] for x in summary['comparacao'][f'{c}_B'] if x[0] is not None]
+        summary[f'{c}_B_camara_recebe_100J'] = bool(b) and all(abs(x - 100) < 1 for x in b)
     pc = res.get('por_site', {}).get('C', {}).get('notificacoes', [])[1:]
     summary['por_site_C_sem_energia_e_marcado'] = bool(pc) and all(g['energia_J'] is None and g['abstencao'] for g in pc)
     (out / 'e2_circuito.json').write_text(json.dumps(summary, indent=1, default=str))

@@ -21,7 +21,7 @@ Rules (corrections to the reference ``traffic_share`` mode):
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 @dataclass
@@ -100,7 +100,7 @@ def outlet_energy(samples: list[Energy], w0: datetime, w1: datetime) -> dict:
             parts.append((o0, o1, s))
     parts.sort(key=lambda p: (p[0], p[1]))
     joules = 0.0
-    covered = 0.0
+    covered_us = 0  # integer microseconds: a float sum of pieces can land just under the window
     ambiguous = False
     last = w0
     for o0, o1, s in parts:
@@ -110,9 +110,10 @@ def outlet_energy(samples: list[Energy], w0: datetime, w1: datetime) -> dict:
             if o1 <= o0:
                 continue
         joules += s.joules * _sec(o0, o1) / _sec(s.start, s.end)
-        covered += _sec(o0, o1)
+        covered_us += (o1 - o0) // timedelta(microseconds=1)
         last = o1
-    return {'joules': joules, 'coverage': covered / span if span > 0 else 0.0, 'ambiguous': ambiguous,
+    span_us = (w1 - w0) // timedelta(microseconds=1)
+    return {'joules': joules, 'coverage': covered_us / span_us if span_us > 0 else 0.0, 'ambiguous': ambiguous,
             'inputs': len(parts)}
 
 
