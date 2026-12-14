@@ -187,7 +187,7 @@ class Run:
 
     # ---------- the move ----------
     def move(self, cam, src, dst, replica_dst, pref_id, confirm_n=3, phase_timeout=30,
-             request_repeats=1, revert_on_fail=True):
+             request_repeats=1, revert_on_fail=True, confirm=True):
         c = self.cfg['cams'][cam]
         dst_upf = self.cfg['sites'][dst]['upf']
         self.n_ops = getattr(self, 'n_ops', 0) + 1
@@ -230,10 +230,28 @@ class Run:
         # N6 at destination
         code, r = self.agent(dst, 'PUT', f'/n6/cams/{cam}', {'ue_ip': sess['ueIpv4'], 'replica': replica_dst})
         res['t_regras'] = self.event(fase='regras_destino', op=op, cam=cam, http=code, resp=r)['utc_ns']
-        # first packet / first result / confirmation at destination
+        if not confirm:
+            # network path ready (TI active); confirmation and source removal are the caller's policy
+            res['ok_rede'] = True
+            return res
+        conf = self.wait_confirm(cam, dst, replica_dst, op, t_req, confirm_n, phase_timeout)
+        res.update(conf)
+        if conf['t_confirmado'] is None:
+            res['erro'] = 'timeout confirmacao'
+            self.event(fase='erro', op=op, cam=cam, motivo=res['erro'])
+            if revert_on_fail:
+                res['reversao'] = self.revert(cam, src, dst, pref_id, op, phase_timeout)
+            return res
+        rem = self.remove_source(cam, src, dst, op)
+        res.update(rem)
+        self.event(fase='fim', op=op, cam=cam, ok=res['ok'])
+        return res
+
+    def wait_confirm(self, cam, dst, replica_dst, op, t_req, confirm_n=3, timeout=30):
+        """First packet (UPF counter at dst), first result and confirmation (confirm_n consecutive
+        useful results reported by the application API of the destination replica)."""
         t_pkt = t_res = t_conf = None
-        base = (self.agent(dst, 'GET', f'/replicas/{replica_dst}')[1] or {})
-        end = time.time() + phase_timeout
+        end = time.time() + timeout
         while time.time() < end and t_conf is None:
             if t_pkt is None:
                 cams = (self.agent(dst, 'GET', '/n6/cams')[1] or {}).get('cams', {})
@@ -254,23 +272,18 @@ class Run:
                     t_conf = self.event(fase='confirmado', op=op, cam=cam, replica=replica_dst,
                                         consecutivos=rc['consecutive_ok'], seq=rc['last_seq'])['utc_ns']
             time.sleep(0.1)
-        res.update(t_primeiro_pacote=t_pkt, t_primeiro_resultado=t_res, t_confirmado=t_conf)
-        if t_conf is None:
-            res['erro'] = 'timeout confirmacao'
-            self.event(fase='erro', op=op, cam=cam, motivo=res['erro'])
-            if revert_on_fail:
-                res['reversao'] = self.revert(cam, src, dst, pref_id, op, phase_timeout)
-            return res
-        # remove at source and confirm
+        return {'t_primeiro_pacote': t_pkt, 't_primeiro_resultado': t_res, 't_confirmado': t_conf}
+
+    def remove_source(self, cam, src, dst, op):
+        """Remove the camera's N6 rule at the source and confirm the session is on dst."""
+        dst_upf = self.cfg['sites'][dst]['upf']
         code, r = self.agent(src, 'DELETE', f'/n6/cams/{cam}')
         n_src = self.upf_sessions(src)
         sess_now = self.session_of(cam)
-        ok = (r or {}).get('rules_left') == 0 and sess_now and sess_now.get('upf') == dst_upf
-        res['t_remocao'] = self.event(fase='remocao_origem', op=op, cam=cam, http=code, resp=r,
-                                      upf_origem_sessoes=n_src, confirmada=bool(ok))['utc_ns']
-        res['ok'] = bool(ok)
-        self.event(fase='fim', op=op, cam=cam, ok=res['ok'])
-        return res
+        ok = (r or {}).get('rules_left') == 0 and bool(sess_now) and sess_now.get('upf') == dst_upf
+        t = self.event(fase='remocao_origem', op=op, cam=cam, http=code, resp=r,
+                       upf_origem_sessoes=n_src, confirmada=bool(ok))['utc_ns']
+        return {'t_remocao': t, 'ok': bool(ok)}
 
     def revert(self, cam, src, dst, pref_id, op, timeout=30):
         """Partial reversal: the camera's session already moved to dst but service there was never
@@ -291,7 +304,8 @@ class Run:
         else:
             self.event(fase='erro', op=op, cam=cam, motivo='reversao sem sessao na origem', sessao=sess)
             return {'ok': False}
-        rid_src = self.cfg['initial'][cam][1] if self.cfg['initial'][cam][0] == src else self.cfg['move_replica'][src]
+        rid_src = self.cfg.get('origem_replica', {}).get(cam) or (
+            self.cfg['initial'][cam][1] if self.cfg['initial'][cam][0] == src else self.cfg['move_replica'][src])
         self.agent(src, 'PUT', f'/n6/cams/{cam}', {'ue_ip': sess['ueIpv4'], 'replica': rid_src})
         code_d, rd = self.agent(dst, 'DELETE', f'/n6/cams/{cam}')
         ok = (rd or {}).get('rules_left') == 0

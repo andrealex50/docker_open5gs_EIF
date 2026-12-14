@@ -20,8 +20,9 @@
 A traffic influence moves one camera's PDU session with the orchestrator's verified procedure
 (orch.Run.move): SMF per-UE UPF preference (local NEF-SMF link, see /declaration), new session on the
 destination UPF, N6 rule towards the instance, first packet, first useful result, confirmation, then
-removal at the source. TI state: ordered (accepted) -> created (rules installed at the destination)
--> active (confirmed useful results) ; error when not confirmed (the move is reverted).
+removal at the source. TI state: ordered (accepted) -> created (session on the destination UPF)
+-> active (N6 rule installed: network path ready); error when the network part fails. After active a
+policy runs (default: confirm useful video, then remove the source; no confirmation -> revert, error).
 Every phase is logged with its timestamp; 'ready' (EAM) and 'active' (TI) are kept apart.
 """
 import argparse
@@ -83,6 +84,8 @@ class Facades:
             zid = str(uuid.uuid5(NS, f'zone:{site}'))
             self.zones[zid] = {'site': site, 'nsId': str(uuid.uuid5(NS, f'ns:{site}'))}
         self.state_file = Path(out) / 'facades_estado.json'
+        self.after_active = None     # policy after TI active (None: confirm video, then remove the source)
+        self.inject = {}             # E4 test injections: {'instancia_falha': {site}, 'ti_falha': {cam}}
 
     # ---------- persistence / log ----------
     def save(self):
@@ -176,6 +179,8 @@ class Facades:
     def _instantiate(self, iid, op):
         inst = self.instances[iid]
         try:
+            if inst['_site'] in self.inject.get('instancia_falha', ()):
+                raise RuntimeError('injected: instance does not start')
             h = self.run.ensure_replica(inst['_site'], inst['_replica'], *self.cfg['replica_ports'][inst['_replica']])
             with self.lock:
                 inst['status'] = 'ready'
@@ -302,10 +307,40 @@ class Facades:
             if code in (200, 201):
                 self.set_ti(tid, 'active', 'mesma_zona')
             return
-        res = self.run.move(ti['_cam'], ti['_src'], ti['_dst'], ti['_replica'], pref_id=f"init-{ti['_cam']}")
-        op_prefix = res.get('op')
-        self.set_ti(tid, 'active' if res.get('ok') else 'error', 'fim', resultado={k: v for k, v in res.items() if k != 'reversao'},
-                    reversao=res.get('reversao'), op=res.get('op'))
+        if ti['_cam'] in self.inject.get('ti_falha', ()):
+            # E4 injection: this device's operation fails at the SMF (preference towards an unknown UPF)
+            cam = ti['_cam']
+            op = f"{self.run.id}:inj:{cam}:{tid[:8]}"
+            self.run.event(fase='pedido', op=op, cam=cam, origem=ti['_src'], destino=ti['_dst'], injecao='ti_falha')
+            code, r = self.run.smf('PUT', f'/init-{cam}', {'supi': self.cfg['cams'][cam]['supi'], 'dnn': 'internet',
+                                                            'snssai': {'sst': 1}, 'validitySec': 60,
+                                                            'upf': self.cfg.get('refused_upf', '192.0.2.1')})
+            self.run.event(fase='erro', op=op, cam=cam, motivo=f'SMF {code}', resp=r)
+            self.set_ti(tid, 'error', 'fim', http=code, injecao='ti_falha')
+            return
+        res = self.run.move(ti['_cam'], ti['_src'], ti['_dst'], ti['_replica'], pref_id=f"init-{ti['_cam']}",
+                            confirm=False)
+        if not res.get('ok_rede'):
+            self.set_ti(tid, 'error', 'fim', resultado=res, op=res.get('op'))
+            return
+        ti['op'] = res.get('op')
+        self.set_ti(tid, 'active', 'active', op=res.get('op'))
+        policy = self.after_active or self.policy_video
+        policy(tid, res)
+
+    def policy_video(self, tid, res):
+        """Default after TI active: confirm useful video at the destination instance, then remove the
+        source rule; without confirmation, revert the camera to the source."""
+        ti = self.tis[tid]
+        conf = self.run.wait_confirm(ti['_cam'], ti['_dst'], ti['_replica'], res['op'], res['t_pedido'])
+        if conf['t_confirmado'] is None:
+            rev = self.run.revert(ti['_cam'], ti['_src'], ti['_dst'], f"init-{ti['_cam']}", res['op'])
+            self.set_ti(tid, 'error', 'revertida', reversao=rev)
+            return
+        rem = self.run.remove_source(ti['_cam'], ti['_src'], ti['_dst'], res['op'])
+        with self.lock:
+            ti['_fases']['confirmado'] = conf['t_confirmado']
+        self.log(fase='ti_confirmada', trafficInfluenceID=tid, cam=ti['_cam'], **conf, **rem)
 
     def on_run_event(self, e):
         """Map orchestrator phases of a TI move onto the TI resource."""
@@ -324,7 +359,7 @@ class Facades:
                 return
             ti = self.tis[tid]
             ti['_fases'][e['fase']] = e['utc_ns']
-            if e['fase'] == 'regras_destino' and ti['state'] == 'ordered':
+            if e['fase'] == 'sessao_destino' and ti['state'] == 'ordered':
                 ti['state'] = 'created'
 
     def set_ti(self, tid, state, fase, **kw):

@@ -118,6 +118,17 @@ def validate_notif(n):
     return None
 
 
+def to_af(r, keep_meta):
+    """EIF report -> AF view: subscSetId stays inside the core (hidden); energyInfo is exposed as
+    energyInfoData (TS 29.122 naming on the AF side); the provenance extension only when asked."""
+    out = {}
+    for k, v in r.items():
+        if k == 'subscSetId' or (k == 'x-energyMeta' and not keep_meta):
+            continue
+        out['energyInfoData' if k == 'energyInfo' else k] = v
+    return out
+
+
 @app.post('/nef-callback/v1/energy/{sid}', status_code=204)
 async def eif_notify(sid: str, request: Request):
     t_rx = time.time_ns()
@@ -137,7 +148,7 @@ async def eif_notify(sid: str, request: Request):
     s['notifications'] += 1
     keep_meta = bool(s['request'].get('propagateMeta'))
     out = {'subscription': f"/3gpp-energy/v1/{s['afId']}/subscriptions/{sid}", 'supi': s['request']['supi'],
-           'reports': [{k: v for k, v in r.items() if keep_meta or k != 'x-energyMeta'} for r in n['reports']],
+           'reports': [to_af(r, keep_meta) for r in n['reports']],
            'nefReceivedNs': t_rx}
     t0 = time.time_ns()
     try:

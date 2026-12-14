@@ -79,7 +79,7 @@ def cadeia(run, ev, cyc, cfg):
         for r in b.get('reports', []):
             m = r.get('x-energyMeta') or {}
             reps.append({'af_ns': n['utc_ns'], 'supi': b.get('supi'), 'sub': b.get('subscription'),
-                         'energy': (r.get('energyInfo') or {}).get('energy'), 'abstained': m.get('abstained'),
+                         'energy': (r.get('energyInfoData') or r.get('energyInfo') or {}).get('energy'), 'abstained': m.get('abstained'),
                          'reason': m.get('reason'), 'w0': m.get('windowStart'), 'w1': m.get('windowEnd'),
                          'mixed': m.get('mixedWindow'),
                          'parts': {p['site']: p.get('selectedBytes', 0) for p in m.get('parts', [])}})
