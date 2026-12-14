@@ -7,6 +7,9 @@
 set -u
 BASE=$1; CFG=$2; E0=$3; KIT=$4; REF=$5; VIDEO=$6; SMOKE=$7; PILOT=$8; CD=$9; shift 9; CC=$1
 APP=$(cd "$(dirname "$0")/../app" && pwd)
+# BASE/commits (two words: docker core), if present, overrides the arguments: the code may be
+# updated (and committed) while the chain waits for E0
+commits() { [ -f "$BASE/commits" ] && { read CD CC < "$BASE/commits"; }; true; }
 LOG=$BASE/depois_e0.jsonl
 log() { echo "{\"utc\":\"$(date -u +%FT%TZ)\",$1}" >> "$LOG"; }
 stop_if() { [ -e "$BASE/PARAR_CADEIA" ] && { log "\"fase\":\"parado\""; exit 0; }; }
@@ -29,6 +32,7 @@ log "\"fase\":\"perfis\",\"H\":\"$H\""
 [ -n "$H" ] || { log "\"fase\":\"sem_H\",\"nota\":\"nenhum nivel 3..5 dentro da capacidade nos dois sites\""; exit 1; }
 stop_if
 
+commits
 # pilot protocol: template + H + observed versions (not frozen: modelo stays true)
 python3 - "$KIT/protocolo.modelo.json" "$BASE/protocolo_piloto_em_uso.json" "$H" "$VIDEO" "$CD" "$CC" <<'EOF'
 import json, sys
@@ -73,6 +77,7 @@ if ! M=$(run_series "$PILOT" dados/piloto); then log "\"fase\":\"piloto_incomple
 log "\"fase\":\"piloto_ok\""
 stop_if
 
+commits
 python3 "$APP/protocolo_piloto.py" --modelo "$KIT/protocolo.modelo.json" --out "$BASE/protocolo.congelado.json" \
   --perfis "$BASE/perfis.json" --g2 "$BASE/g2.json" --piloto "$KIT/dados/piloto" --config "$CFG" --video "$VIDEO" \
   --commit-docker "$CD" --commit-core "$CC" > "$BASE/protocolo_congelado.txt" 2>&1 \
