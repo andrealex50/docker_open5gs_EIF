@@ -205,6 +205,8 @@ class Agent:
                 ipt('-t', table, '-D', h, '-j', chain, check=False)
             ipt('-t', table, '-F', chain, check=False)
             ipt('-t', table, '-X', chain, check=False)
+        # back to the initial state of a started agent: empty chains hooked, so later rules work
+        self.setup_chains()
         return {'clean': True}
 
 
@@ -248,6 +250,8 @@ def serve(agent, port):
                                                              int(b.get('vip_port', agent.a.vip_port))))
                     if method == 'DELETE' and len(p) == 3:
                         return self.reply(200, agent.remove(p[2]))
+                if p == ['host'] and method == 'GET':
+                    return self.reply(200, host_state())
                 if p == ['n6', 'cumulative'] and method == 'GET':
                     # bytes per camera since this agent started (removed rules included),
                     # monotonic per (camera, agent epoch): consumers diff it per window
@@ -314,6 +318,54 @@ def serve(agent, port):
             self.route('DELETE')
 
     ThreadingHTTPServer((agent.a.bind, port), H).serve_forever()
+
+
+def host_state():
+    """Host load, CPU time, frequency and temperatures (procfs/sysfs, no root needed)."""
+    out = {'utc_ns': time.time_ns()}
+    try:
+        cpu = open('/proc/stat').readline().split()[1:]
+        out['cpu_jiffies'] = [int(x) for x in cpu]   # user nice system idle iowait irq softirq steal
+        out['loadavg'] = [float(x) for x in open('/proc/loadavg').read().split()[:3]]
+        mem = dict(l.split(':', 1) for l in open('/proc/meminfo') if ':' in l)
+        out['mem_available_kb'] = int(mem['MemAvailable'].split()[0])
+    except (OSError, ValueError, KeyError):
+        pass
+    freqs = []
+    base = '/sys/devices/system/cpu'
+    for d in sorted(os.listdir(base)):
+        f = os.path.join(base, d, 'cpufreq', 'scaling_cur_freq')
+        if d.startswith('cpu') and os.path.exists(f):
+            try:
+                freqs.append(int(open(f).read()))
+            except (OSError, ValueError):
+                pass
+    out['freq_khz'] = freqs
+    temps = {}
+    for root in ('/sys/class/thermal', '/sys/class/hwmon'):
+        if not os.path.isdir(root):
+            continue
+        for d in sorted(os.listdir(root)):
+            dp = os.path.join(root, d)
+            if root.endswith('thermal') and d.startswith('thermal_zone'):
+                try:
+                    temps[open(os.path.join(dp, 'type')).read().strip() + ':' + d] = \
+                        int(open(os.path.join(dp, 'temp')).read()) / 1000
+                except (OSError, ValueError):
+                    pass
+            elif root.endswith('hwmon'):
+                try:
+                    name = open(os.path.join(dp, 'name')).read().strip()
+                except OSError:
+                    continue
+                for f in sorted(os.listdir(dp)):
+                    if f.startswith('temp') and f.endswith('_input'):
+                        try:
+                            temps[f'{name}:{d}:{f[:-6]}'] = int(open(os.path.join(dp, f)).read()) / 1000
+                        except (OSError, ValueError):
+                            pass
+    out['temp_c'] = temps
+    return out
 
 
 def main():

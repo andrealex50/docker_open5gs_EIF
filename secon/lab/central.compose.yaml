@@ -355,6 +355,75 @@ services:
     networks:
       default:
         ipv4_address: 172.22.0.72
+  cam3:
+    image: docker_ueransim
+    container_name: secon-cam3
+    depends_on:
+      - gnb
+    env_file:
+      - ../../.env
+    environment:
+      - CAM_IMSI=001011234567903
+      - CAM_IMEI=356938035643903
+      - CAM_IMEISV=4370816125816903
+      - NR_GNB_IP=${SECON_CENTRAL_ADDR}
+    entrypoint: ["/bin/bash", "/mnt/secon/ue_init.sh"]
+    volumes:
+      - ../ueransim:/mnt/secon:ro
+    cap_add:
+      - NET_ADMIN
+    privileged: true
+    stdin_open: true
+    tty: true
+    networks:
+      default:
+        ipv4_address: 172.22.0.73
+  cam4:
+    image: docker_ueransim
+    container_name: secon-cam4
+    depends_on:
+      - gnb
+    env_file:
+      - ../../.env
+    environment:
+      - CAM_IMSI=001011234567904
+      - CAM_IMEI=356938035643904
+      - CAM_IMEISV=4370816125816904
+      - NR_GNB_IP=${SECON_CENTRAL_ADDR}
+    entrypoint: ["/bin/bash", "/mnt/secon/ue_init.sh"]
+    volumes:
+      - ../ueransim:/mnt/secon:ro
+    cap_add:
+      - NET_ADMIN
+    privileged: true
+    stdin_open: true
+    tty: true
+    networks:
+      default:
+        ipv4_address: 172.22.0.74
+  cam5:
+    image: docker_ueransim
+    container_name: secon-cam5
+    depends_on:
+      - gnb
+    env_file:
+      - ../../.env
+    environment:
+      - CAM_IMSI=001011234567905
+      - CAM_IMEI=356938035643905
+      - CAM_IMEISV=4370816125816905
+      - NR_GNB_IP=${SECON_CENTRAL_ADDR}
+    entrypoint: ["/bin/bash", "/mnt/secon/ue_init.sh"]
+    volumes:
+      - ../ueransim:/mnt/secon:ro
+    cap_add:
+      - NET_ADMIN
+    privileged: true
+    stdin_open: true
+    tty: true
+    networks:
+      default:
+        ipv4_address: 172.22.0.75
   emit1:
     image: secon_app:dev
     container_name: secon-emit1

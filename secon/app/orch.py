@@ -427,6 +427,96 @@ class Run:
                                 j['payload'].get('cumulatedEnergy'), 'pdu_mqtt'])
 
 
+def host_sampler(run, period_s, stop):
+    """Host state of every site every period_s -> host.jsonl (independent of the levels)."""
+    with open(run.dir / 'host.jsonl', 'a', buffering=1) as f:
+        while not stop.is_set():
+            for site in run.cfg['sites']:
+                code, h = run.agent(site, 'GET', '/host')
+                if code == 200:
+                    f.write(json.dumps({'site': site, **h}, separators=(',', ':')) + '\n')
+            stop.wait(period_s)
+
+
+def e0(cfg, a):
+    """E0 series on one edge: base period with the UPF active and no application, then six
+    levels in a seeded random order (application ready without video, 1..5 cameras)."""
+    import random
+    site, other = a.site, [s for s in cfg['sites'] if s != a.site]
+    run_id = f'E0-{site}-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    run = Run(cfg, Path(a.out) / run_id, run_id)
+    cams = sorted(cfg['cams'])[:a.max_cams]
+    reps = {cam: f'{site}{i + 1}' for i, cam in enumerate(cams)}
+    ports = {r: [5000 + i + 1, 6000 + i + 1] for i, r in enumerate(reps.values())}
+    cfg['replica_ports'].update(ports)
+    levels = ['app_sem_video'] + list(range(1, len(cams) + 1))
+    random.Random(a.seed).shuffle(levels)
+    run.event(fase='e0_plano', site=site, outra=other, camaras=cams, ordem=levels, seed=a.seed,
+              base_min=a.base_min, patamar_min=a.level_min, descarte_min=a.discard_min)
+    # the other edge idles: no rules, no replicas
+    for o in other:
+        code, r = run.agent(o, 'DELETE', '/all')
+        run.event(fase='repouso', site=o, http=code, resp=r)
+    # every camera's session on this site
+    for cam in cams:
+        run.place(cam, site, None, pref_id=f'init-{cam}')
+    end = time.time() + 60
+    while time.time() < end:
+        sess = {c: run.session_of(c) for c in cams}
+        if all(v and v.get('operational') and v.get('upf') == cfg['sites'][site]['upf'] for v in sess.values()):
+            break
+        time.sleep(0.5)
+    run.event(fase='sessoes', sessoes=sess)
+    stop = threading.Event()
+    th = threading.Thread(target=host_sampler, args=(run, a.host_period, stop), daemon=True)
+    th.start()
+    run.snapshot('antes')
+    # base: UPF active, application stopped
+    run.agent(site, 'DELETE', '/all')
+    t = run.event(fase='patamar_inicio', patamar='upf_sem_aplicacao', duracao_s=a.base_min * 60)['utc_ns']
+    time.sleep(a.base_min * 60)
+    run.event(fase='patamar_fim', patamar='upf_sem_aplicacao', inicio_ns=t)
+    for lv in levels:
+        for cam, rid in reps.items():
+            run.ensure_replica(site, rid, *ports[rid])
+        k = 0 if lv == 'app_sem_video' else lv
+        active = cams[:k]
+        for cam in cams:
+            if cam in active:
+                s_ = run.session_of(cam)
+                code, r = run.agent(site, 'PUT', f'/n6/cams/{cam}', {'ue_ip': s_['ueIpv4'], 'replica': reps[cam]})
+                if code not in (200, 201):
+                    run.event(fase='erro', cam=cam, motivo=f'N6 {code}: {r}')
+                    raise RuntimeError(f'N6 rule for {cam} at {site}: {code} {r}')
+            else:
+                run.agent(site, 'DELETE', f'/n6/cams/{cam}')
+        dur = a.level_min * 60
+        t0 = (now() // 10**9 + 2) * 10**9
+        run.emitters = {}
+        for cam in active:
+            run.start_emitter(cam, t0, dur, seed=cfg.get('seed', 0))
+        run.event(fase='patamar_inicio', patamar=str(lv), camaras=active, t0_ns=t0, duracao_s=dur)
+        time.sleep(max(0, (t0 - now()) / 1e9) + dur)
+        run.wait_emitters(timeout=30)
+        run.event(fase='patamar_fim', patamar=str(lv), inicio_ns=t0)
+        # emitter files of this level are kept apart
+        for cam in active:
+            for kind in ('frames', 'emit'):
+                src = run.dir / (f'{kind}_{cam}.csv' if kind == 'frames' else f'{kind}_{cam}.jsonl')
+                if src.exists():
+                    src.rename(run.dir / f'{src.stem}_p{lv}{src.suffix}')
+    stop.set()
+    th.join(timeout=10)
+    run.agent(site, 'DELETE', '/all')
+    run.snapshot('depois')
+    t_end = now()
+    run.collect(run.t_start, t_end)
+    manifest = {'run_id': run_id, 'inicio_ns': run.t_start, 'fim_ns': t_end, 'args': vars(a), 'config': cfg,
+                'ordem': levels}
+    (run.dir / 'manifest.json').write_text(json.dumps(manifest, indent=1))
+    print(json.dumps({'run': str(run.dir), 'ordem': levels}))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', required=True)
@@ -439,10 +529,21 @@ def main():
     g.add_argument('--recusa', action='store_true')
     g.add_argument('--reversao', action='store_true')
     g.add_argument('--cadeia', action='store_true', help='feeder + EIF->NEF->AF subscriptions during the run')
+    e = sub.add_parser('e0')
+    e.add_argument('--site', required=True)
+    e.add_argument('--out', required=True)
+    e.add_argument('--base-min', type=float, default=30)
+    e.add_argument('--level-min', type=float, default=10)
+    e.add_argument('--discard-min', type=float, default=3)
+    e.add_argument('--max-cams', type=int, default=5)
+    e.add_argument('--seed', type=int, default=1)
+    e.add_argument('--host-period', type=float, default=5)
     s = sub.add_parser('estado')
     a = ap.parse_args()
     cfg = json.load(open(a.config))
     cfg['_path'] = os.path.abspath(a.config)
+    if a.cmd == 'e0':
+        return e0(cfg, a)
     if a.cmd == 'estado':
         r = Run.__new__(Run)
         r.cfg = cfg
