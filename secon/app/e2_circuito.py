@@ -32,8 +32,11 @@ COMPOSE = str(HERE.parent / 'lab' / 'e2.compose.yaml')
 COLL = 'http://127.0.0.1:8089'
 NEF = 'http://127.0.0.1:7798'
 AF_BIND, AF_PORT = '172.23.0.1', 7096
-CONFIGS = {'referencia': {'E2_MODE': 'traffic_share', 'E2_META': '0'},
-           'por_site': {'E2_MODE': 'site_traffic_share', 'E2_META': '1'}}
+# E2_DELAY: the EIF asks the collector this long after each window ends (the lab uses 25 s), so the
+# last 1 s samples of the window are already stored; with 0 the window always looks ~94 % covered.
+CONFIGS = {'referencia': {'E2_MODE': 'traffic_share', 'E2_META': '0', 'E2_DELAY': '5'},
+           'referencia_com_meta': {'E2_MODE': 'traffic_share', 'E2_META': '1', 'E2_DELAY': '5'},
+           'por_site': {'E2_MODE': 'site_traffic_share', 'E2_META': '1', 'E2_DELAY': '5'}}
 SUPI = {'C': 'imsi-999990000000001', 'D': 'imsi-999990000000002'}
 
 
@@ -77,9 +80,10 @@ def feed(scenario, site_mode, stop, log):
             if stop.wait(0.05):
                 return
         tr = {'supi': SUPI[scenario], 'timestamp': iso(nxt), 'tx_bytes': 100_000, 'rx_bytes': 0,
-              'dnn': 'internet', 'snssai': '1', 'source': 'sintetico_e2'}
+              'dnn': 'internet', 'snssai': '1', 'source': 'manual'}
         if site_mode:
             tr.update(site='A', window_start=iso(t), window_end=iso(nxt))
+        # the same samples go to every configuration (site fields are ignored by traffic_share)
         c, r = http('POST', COLL + '/samples/traffic', tr)
         log.write(json.dumps({'pedido': 'traffic', 'corpo': tr, 'http': c, 'resposta': r}) + '\n')
         value = 0.13 if scenario == 'D' else (8.0 if t % 10 < 5 else None)
@@ -117,7 +121,7 @@ def main():
                                    '--log', str(d / 'af.jsonl')], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             stop = threading.Event()
             log = open(d / 'coletor_pedidos.jsonl', 'w', buffering=1)
-            th = threading.Thread(target=feed, args=(sc, cname == 'por_site', stop, log), daemon=True)
+            th = threading.Thread(target=feed, args=(sc, env['E2_MODE'] == 'site_traffic_share', stop, log), daemon=True)
             th.start()
             time.sleep(12)
             body = {'notificationDestination': f'http://{AF_BIND}:{AF_PORT}/af/v1/energy', 'supi': SUPI[sc],

@@ -104,6 +104,7 @@ def main():
     pil = Path(a.piloto)
     keep = {}
     waits = []
+    clock_err = []
     for adir in sorted(pil.glob('*/t*')):
         qc_p, man_p = adir / 'qc.json', adir / 'manifest.json'
         if not qc_p.exists() or not man_p.exists():
@@ -112,6 +113,8 @@ def main():
         if not qc.get('dados_validos'):
             continue
         row = man['fila']
+        if (man.get('relogios') or {}).get('max_erro_ms') is not None:
+            clock_err.append(man['relogios']['max_erro_ms'])
         ev = [json.loads(l) for l in open(adir / 'eventos.jsonl')]
         t0 = next((e['t0_ns'] for e in ev if e.get('fase') == 't0'), None)
         if row['ensaio'] == 'E3' and row['acao'] == 'manter' and t0:
@@ -149,6 +152,8 @@ def main():
     p['analise']['g2_nota'] = ('sem referencia independente calibrada para pulsos de energia conhecida; '
                                'a transicao individual fica por resolver; mantem-se a comparacao de horizontes')
     p['analise']['id_treino'] = perfis.get('fonte')
+    if clock_err:
+        p['analise']['max_erro_relogios_ms'] = max(clock_err)
     if p['analise'].get('max_erro_relogios_ms') is None:
         pend.append('analise.max_erro_relogios_ms: medir desvios dos relogios das tres maquinas')
     p['versoes_observadas'].update(commit_docker=a.commit_docker, commit_core=a.commit_core, imagens=ids,

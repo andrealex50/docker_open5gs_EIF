@@ -11,11 +11,15 @@ The decider's association uses only what its interface showed before the report 
   eam      (simple): the camera's TI resource -> appInstanceId -> instance;
   nfv_zona (temporal): the NS (zone) the camera was in during the window, from the zone views and
            the TI active time; with more than one VNF instance in that zone -> 'ambiguo';
-  nfv_mapa (map): as nfv_zona, then the VNF -> CAMARA instance map in the NS view.
+  nfv_mapa (map): as nfv_zona, then the VNF whose CAMARA instance (map metadata) is the one the
+           decider's own TI request named for the camera.
+Source replicas are not EAM instances (started by the reset), so windows in the source zone have no
+VNF to name: 'desconhecido' under nfv_*; under eam the simple association takes the camera's TI as
+it stood when the report arrived, with no regard to the window (its known weakness).
 Class: certo | errado | ambiguo | desconhecido (no association possible) | misto | indeterminado.
 Counts per class, coverage, and accuracy among verifiable decisions.
 
-Usage: e1_analise.py SERIE_DIR OUT_DIR -> OUT_DIR/r1_atribuicao.csv, r1_resumo.json
+Usage: e1_analise.py SERIE_DIR OUT_DIR [--replay-sem-mapa] -> OUT_DIR/r1_atribuicao.csv, r1_resumo.json
 """
 import csv
 import json
@@ -23,23 +27,32 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from serie_util import closed_attempts  # noqa: E402
+
 
 def ns(iso):
     return int(datetime.fromisoformat(iso.replace('Z', '+00:00')).timestamp() * 1e9)
 
 
+REPLAY = '--replay-sem-mapa' in sys.argv
+
+
 def main():
-    serie, out = Path(sys.argv[1]), Path(sys.argv[2])
+    args = [x for x in sys.argv[1:] if not x.startswith('--')]
+    serie, out = Path(args[0]), Path(args[1])
     out.mkdir(parents=True, exist_ok=True)
     rows = []
-    for fz in sorted(serie.glob('*/FECHADO.json')):
-        j = json.load(open(fz))
-        adir = fz.parent / j['tentativa']
+    for adir in closed_attempts(serie):
         man = json.load(open(adir / 'manifest.json'))
         row = man['fila']
         if row['ensaio'] != 'E1':
             continue
         itf = row['interface']
+        label = itf
+        if REPLAY and itf == 'nfv_mapa':
+            # OPERACAO E1: same run with the map removed in replay, isolating the effect of the IDs
+            itf, label = 'nfv_zona', 'nfv_mapa_replay_sem_mapa'
         api = [json.loads(l) for l in open(adir / 'api.jsonl')]
         st = json.load(open(adir / 'facades_estado.json')) if (adir / 'facades_estado.json').exists() else {}
         inst_rep = {i: v['_replica'] for i, v in st.get('instances', {}).items()}
@@ -74,33 +87,32 @@ def main():
                 ns_z = next((n for n in nss if n['nsInstanceName'] == f'ns_{zone}'), None) if zone else None
                 vnfs = (ns_z or {}).get('vnfInstance', [])
                 if zone is None:
-                    decided, how = 'misto', 'janela atravessa active'
+                    decided, how = 'ambiguo', 'janela atravessa active (duas zonas)'
                 elif itf == 'nfv_zona':
                     if len(vnfs) == 1:
                         decided, how = vnfs[0]['vnfInstanceName'].replace('det_', ''), 'zona com uma VNF'
                     elif len(vnfs) > 1:
                         decided, how = 'ambiguo', f'zona com {len(vnfs)} VNF'
                 else:
-                    # the map gives the camera's CAMARA instance; the decider needs its TI view for the
-                    # camera -> instance link, kept in the map metadata of the VNF serving it
-                    cand = [v for v in vnfs if (v.get('metadata') or {}).get('camaraAppInstanceId') in inst_rep]
-                    tis_inst = {v['metadata']['camaraAppInstanceId'] for v in cand}
-                    # camera -> instance: the same round-robin the orchestrator used (index in camaras)
-                    k = man['camaras'].index(cam)
-                    ordered = sorted(tis_inst, key=lambda i: inst_rep[i])
-                    if ordered:
-                        decided, how = inst_rep[ordered[k % len(ordered)]], 'mapa VNF->instancia'
+                    # the map links each VNF to a CAMARA instance; the camera -> instance link is the
+                    # decider's own TI request (ti_aceite, known before the report arrived)
+                    mine = [e for e in ev if e.get('fase') == 'ti_aceite' and e.get('cam') == cam
+                            and e['utc_ns'] <= rx]
+                    want = mine[-1]['appInstanceId'] if mine else None
+                    hit = [v for v in vnfs if (v.get('metadata') or {}).get('camaraAppInstanceId') == want]
+                    if want and len(hit) == 1:
+                        decided, how = inst_rep.get(want), 'mapa VNF->instancia'
             if not truth:
                 cls = 'indeterminado'
             elif len(truth) > 1:
                 cls = 'misto'
             elif decided is None:
                 cls = 'desconhecido'
-            elif decided in ('ambiguo', 'misto'):
+            elif decided == 'ambiguo':
                 cls = decided
             else:
                 cls = 'certo' if decided == next(iter(truth)) else 'errado'
-            rows.append({'id': row['id'], 'tentativa': adir.name, 'interface': itf, 'cam': cam, 'msg_id': m['msg_id'],
+            rows.append({'id': row['id'], 'tentativa': adir.name, 'interface': label, 'cam': cam, 'msg_id': m['msg_id'],
                          'w0_ns': w0, 'w1_ns': w1, 'verdade': '|'.join(sorted(truth)), 'decisao': decided,
                          'como': how, 'classe': cls})
     with open(out / 'r1_atribuicao.csv', 'w', newline='') as f:

@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from g1_analise import qos  # noqa: E402
+from serie_util import closed_attempts  # noqa: E402
 
 
 def load_power(adir):
@@ -58,9 +59,7 @@ def energy(s, a, b):
 
 
 def attempts(serie):
-    for fz in sorted(Path(serie).glob('*/FECHADO.json')):
-        j = json.load(open(fz))
-        adir = fz.parent / j['tentativa']
+    for adir in closed_attempts(serie):
         man = json.load(open(adir / 'manifest.json'))
         if man['fila']['ensaio'] == 'E3':
             yield adir, man, json.load(open(adir / 'qc.json'))

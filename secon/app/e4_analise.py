@@ -18,15 +18,16 @@ import statistics as st
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from serie_util import closed_attempts  # noqa: E402
+
 
 def main():
     serie, out = Path(sys.argv[1]), Path(sys.argv[3])
     ref = {j['idx']: j['digest'] for j in map(json.loads, open(sys.argv[2]))}
     out.mkdir(parents=True, exist_ok=True)
     rows = []
-    for fz in sorted(serie.glob('*/FECHADO.json')):
-        j = json.load(open(fz))
-        adir = fz.parent / j['tentativa']
+    for adir in closed_attempts(serie):
         man = json.load(open(adir / 'manifest.json'))
         row = man['fila']
         if row['ensaio'] != 'E4':
