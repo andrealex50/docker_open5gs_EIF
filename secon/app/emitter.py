@@ -90,24 +90,30 @@ class Emitter:
         with self.lock:
             self.sock, self.ue_ip = s, ip
         self.event(ev='connect', ue_ip=ip)
-        threading.Thread(target=self.reader, args=(s,), daemon=True).start()
+        threading.Thread(target=self.reader, args=(s, ip), daemon=True).start()
         return True
 
     def drop(self, why):
+        # shutdown only: the reader thread owns the socket and closes it when its recv returns.
+        # Closing here while the reader sat between two recv calls freed the descriptor number; the
+        # next connect reused it and the old reader then read (stole) bytes of the new connection,
+        # leaving the new reader out of frame, blocked on a bogus length (pilot, 14/12).
         with self.lock:
             s, self.sock = self.sock, None
         if s:
             try:
-                s.close()
+                s.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
             self.event(ev='disconnect', reason=why, ue_ip=self.ue_ip)
 
-    def reader(self, s):
+    def reader(self, s, ip=None):
         try:
             while True:
                 hdr = proto.recv_exact(s, proto.RESULT_HDR.size)
                 magic, cam, seq, recv_ns, done_ns, n = proto.RESULT_HDR.unpack(hdr)
+                if magic != proto.MAGIC_RESULT or n > proto.MAX_FRAME:
+                    raise ValueError(f'bad result header (magic {magic!r}, length {n})')
                 body = json.loads(proto.recv_exact(s, n))
                 now = time.time_ns()
                 with self.lock:
@@ -118,8 +124,19 @@ class Emitter:
                 row.update(resultado_ns=now, instancia=body.get('instance'), digest=body.get('digest'))
                 self.flush_row(row)
         except (ConnectionError, OSError, ValueError) as e:
-            if self.sock is s:
+            current = self.sock is s
+            self.event(ev='reader_end', erro=str(e)[:200], ligacao_atual=current, ue_ip_ligacao=ip)
+            if current:
                 self.drop(f'reader: {e}')
+        except Exception as e:  # noqa: BLE001  (anything else would kill the reader silently)
+            self.event(ev='reader_crash', erro=repr(e)[:300], ue_ip_ligacao=ip)
+            if self.sock is s:
+                self.drop(f'reader crash: {e!r}')
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def flush_row(self, r):
         self.csv.writerow([self.a.cam, r['seq'], r['idx'], r['previsto_ns'], r.get('enviado_ns', ''),

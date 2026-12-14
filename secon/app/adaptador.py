@@ -405,15 +405,22 @@ class Attempt:
                     break
                 time.sleep(0.2)
             self.run.agent(self.src, 'PUT', f'/n6/cams/{cam}', {'ue_ip': (sess or {}).get('ueIpv4'), 'replica': rid})
+            # the recovery emitter writes (appending) to the same file names as the observation's:
+            # set the observation files aside first, then put them back
+            names = (f'frames_{cam}.csv', f'emit_{cam}.jsonl')
+            for name in names:
+                if (self.dir / name).exists():
+                    (self.dir / name).rename(self.dir / f'{name}.observacao')
             t_req = now()
             self.run.emitters = {}
             self.run.start_emitter(cam, (now() // 10**9 + 1) * 10**9, 20, seed=0)
             conf = self.run.wait_confirm(cam, self.src, rid, op, t_req, 3, 30)
             self.run.wait_emitters(timeout=30)
-            for kind in ('frames', 'emit'):
-                src_f = self.dir / (f'frames_{cam}.csv' if kind == 'frames' else f'emit_{cam}.jsonl')
-                if src_f.exists():
-                    src_f.rename(self.dir / f'recuperacao_{src_f.name}')
+            for name in names:
+                if (self.dir / name).exists():
+                    (self.dir / name).rename(self.dir / f'recuperacao_{name}')
+                if (self.dir / f'{name}.observacao').exists():
+                    (self.dir / f'{name}.observacao').rename(self.dir / name)
             ok = conf['t_confirmado'] is not None
             if ok:
                 self.run.agent(self.dst, 'DELETE', f'/n6/cams/{cam}')
