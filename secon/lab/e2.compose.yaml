@@ -1,0 +1,85 @@
+# E2: isolated EIF/NEF circuit with synthetic data only (own network, own NRF, in-memory collector).
+# Nothing here touches the lab core, the PDU or the edges.
+# Mode per run: E2_MODE=traffic_share E2_META=0 (reference) | E2_MODE=site_traffic_share E2_META=1
+name: secon-e2
+services:
+  nrf:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    container_name: secon-e2-nrf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=nrf
+      - NRF_IP=172.23.0.10
+      - SCP_IP=172.23.0.11
+      - MONGO_IP=172.23.0.2
+    volumes:
+      - ../../nrf:/mnt/nrf
+      - ${E2_DATA:-/tmp/secon-e2}/log:/open5gs/install/var/log/open5gs
+    networks:
+      default:
+        ipv4_address: 172.23.0.10
+  eif:
+    image: ${SECON_IMAGE:-docker_open5gs:secon}
+    container_name: secon-e2-eif
+    depends_on:
+      - nrf
+    env_file:
+      - ../../.env
+    environment:
+      - COMPONENT_NAME=eif
+      - NRF_IP=172.23.0.10
+      - SCP_IP=172.23.0.11
+      - MONGO_IP=172.23.0.2
+      - EIF_IP=172.23.0.43
+      - EIF_ENERGY_COLLECTOR_HOST=172.23.0.44
+      - EIF_ENERGY_COLLECTOR_PORT=8088
+      - EIF_REPORT_DELAY_SEC=${E2_DELAY:-0}
+      - EIF_PROPAGATE_META=${E2_META:-0}
+    volumes:
+      - ../../eif:/mnt/eif
+      - ${E2_DATA:-/tmp/secon-e2}/log:/open5gs/install/var/log/open5gs
+    networks:
+      default:
+        ipv4_address: 172.23.0.43
+  collector:
+    image: secon_collector:dev
+    container_name: secon-e2-collector
+    environment:
+      - ENERGY_COLLECTOR_PORT=8088
+      - ENERGY_COLLECTOR_STORAGE=memory
+      - ENERGY_SOURCE=external_wattmeter
+      - EXTERNAL_ENERGY_SOURCE=external_wattmeter
+      - EXTERNAL_ENERGY_METRIC=measured_energy
+      - POWERAPI_COMPARISON_ENABLED=false
+      - ENERGY_ATTRIBUTION_MODE=${E2_MODE:-traffic_share}
+      - ENERGY_SITE_OUTLETS=A:17;B:21
+      - ENERGY_MIN_COVERAGE=1.0
+      - ENERGY_SITE_ESTIMATE=true
+    volumes:
+      - ../../energy-collector:/app:ro
+    ports:
+      - "127.0.0.1:8089:8088/tcp"
+    networks:
+      default:
+        ipv4_address: 172.23.0.44
+  nef:
+    image: secon_nef:dev
+    container_name: secon-e2-nef
+    environment:
+      - NEF_EIF_URI=http://172.23.0.43:7777
+      - NEF_CALLBACK_BASE=http://172.23.0.45:7777
+      - NEF_LOG=/data/nef.jsonl
+    volumes:
+      - ${E2_DATA:-/tmp/secon-e2}:/data
+    ports:
+      - "127.0.0.1:7798:7777/tcp"
+    networks:
+      default:
+        ipv4_address: 172.23.0.45
+networks:
+  default:
+    name: secon_e2
+    ipam:
+      config:
+        - subnet: 172.23.0.0/24

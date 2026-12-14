@@ -96,7 +96,8 @@ class Attempt:
         self.ref = ref
         self.perfis = perfis
         self.cfg = copy.deepcopy(cfg)
-        n = 2 if row['carga'] == 'L' else proto['carga'].get('H')
+        spec = proto['carga'].get(row['carga'])
+        n = spec.get('camaras') if isinstance(spec, dict) else spec
         if not n:
             raise Inviavel('carga H por definir no protocolo')
         self.n = int(n)
@@ -232,7 +233,12 @@ class Attempt:
                     return
                 if politica == 'espera':
                     time.sleep(float(espera))
-            rem = self.run.remove_source(cam, ti['_src'], ti['_dst'], res['op'])
+            if cam in injections.get('sem_remocao', ()):
+                # pilot injection (adapter only): the confirmation of the source removal is lost
+                t_r = self.ev(fase='injecao', tipo='sem_remocao', cam=cam)['utc_ns']
+                rem = {'t_remocao': t_r, 'ok': False}
+            else:
+                rem = self.run.remove_source(cam, ti['_src'], ti['_dst'], res['op'])
             self.conclude(cam, rem['ok'], politica if rem['ok'] else 'remocao na origem nao confirmada',
                           t_remocao=rem['t_remocao'])
 
@@ -286,6 +292,8 @@ class Attempt:
         if falha == 'parcial':
             self.f.inject['ti_falha'] = {self.cams[1]}
             self.ev(fase='injecao', tipo='ti_falha', cam=self.cams[1])
+        if falha == 'sem_remocao':
+            inj['sem_remocao'] = {self.cams[1]}
         if falha == 'apos_active':
             inj['apos_active'] = {self.cams[1]}
             c2_inst = self.f.instances[insts[1 % len(insts)]]
@@ -622,6 +630,11 @@ def main():
         adir = serie / row['id'] / tname
         (serie / row['id']).mkdir(parents=True, exist_ok=True)
         note(fase='inicio', id=row['id'], tentativa=tname)
+        try:
+            import relogios
+            clocks = relogios.medir(cfg, 10)
+        except Exception as e:  # noqa: BLE001
+            clocks = {'erro': repr(e)[:200]}
         t_begin = now()
         try:
             att = Attempt(cfg, proto, row, adir, ref, perfis)
@@ -652,7 +665,7 @@ def main():
                'fachadas': att.f.declaration()['fachadas'], 'adaptador': ADAPTER_VERSION, 'semente': row['seed_bloco'],
                'modelo_sha256': proto['carga'].get('modelo_sha256'),
                'reposicao': 'DELETE /all nas duas edges; sessoes de todas as camaras na origem; replicas e regras N6 na origem',
-               'camaras': att.cams, 'atribuicao_replicas': att.assign}
+               'camaras': att.cams, 'atribuicao_replicas': att.assign, 'relogios': clocks}
         ev = [json.loads(l) for l in open(adir / 'eventos.jsonl')]
         t0 = next((e['t0_ns'] for e in ev if e.get('fase') == 't0'), None)
         if t0:
